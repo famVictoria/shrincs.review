@@ -74,6 +74,11 @@ no_reoffer_release_reasons: [already-reported, premise-doubtful, out-of-scope]
 # releases count. 0 or absent turns the rule off.
 # SEC-15: Require 3 distinct people before retiring an unanswered question under already-reported-unlinked.
 already_reported_retire_after: 3
+# Deprioritize open non-sourcing lead-research tasks that one or more contributors have already released as
+# already-reported so fresh untouched questions are offered first instead of cycling known duplicates back-to-back
+# across contributors. Such tasks remain eligible (behind untouched questions) so they can still reach the SEC-15
+# 3-person retirement quorum, and their work packet surfaces prior already-reported counts and prior-work reports.
+deprioritize_already_reported: true
 # Refilling the question pool (ADR 0040, owner direction 2026-12-13, dispatch-5). This block replaces
 # seed_autospawn_when_general_slots_below, which no code ever read. The pool is the question tasks the API could issue
 # now: open lead-research tasks with a free slot, no active holder, no merged answer and no answer waiting in an open
@@ -143,8 +148,10 @@ replenish:
 # The active task window (ADR 0041: docs/adr/0041-active-task-window.md, owner direction 2026-12-13, dispatch-7). Only a bounded number of question tasks is
 # on offer at a time; the rest wait in a backlog that issuing work never reads, so the cost of a next-task call no
 # longer grows with the number of waiting tasks. An open task of a kinds kind is either active (issued as before) or in
-# the backlog (open, not offered by next-task; a claim by name is refused with "task-not-open: backlog; it is offered
-# when the active set has room"). On offer means open, active and with no active or fulfilled lease. When fewer than
+# the backlog (open, not offered by next-task; claiming a backlog task by ID is refused with "task-not-open: backlog;
+# it is offered when the active set has room" only when `allow_backlog_claim` is `false` — when `allow_backlog_claim:
+# true` (`dispatch-13`, below), claiming or confirming by ID atomically promotes that task with reason `claim-by-id`).
+# On offer means open, active and with no active or fulfilled lease. When fewer than
 # refill_below tasks are on offer, backlog tasks are promoted until size are: highest priority first, then oldest,
 # spread over different areas (a task's first target), one audit entry (window.promote) per batch. A new task is active
 # while fewer than size are on offer and enters the backlog otherwise. A task with an active or fulfilled lease or a
@@ -194,3 +201,15 @@ misalignment:
   api_verify_only: true
   require_explicit_verdict: true
   exclude_verification_receipts: true
+# Per-pin excluded non-consensus path prefixes (#146301):
+# New findings pinning these keys under any listed prefix are rejected with `finding.out-of-scope-excluded-path`.
+excluded_pin_path_prefixes:
+  ext-libsecp521r1:
+    - p521/src/modules/musig/
+    - p521/include/secp521r1_musig.h
+    - p521/src/modules/ecdsa
+    - p521/include/secp521r1_ecdsa
+    - p521/src/modules/ellswift/
+    - p521/include/secp521r1_ellswift.h
+    - p521/src/modules/ecdh/
+    - p521/include/secp521r1_ecdh.h

@@ -9,6 +9,7 @@
 use super::related_records::{RelatedIndex, RelatedView, Retired};
 use crate::checker::loader::read_content;
 use crate::{
+    packed::{Packed, unpack},
     autoreview::{DesignationRow, public_designation},
     checker::{
         derive::{FindingOutcome, NodeAssessment, derive_all, derive_finding, derive_graveyard},
@@ -25,10 +26,12 @@ use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
+    time::{Duration, Instant},
 };
 
 /// Kinds the MCP tools filter on. `node` covers the curated graph (SPC, CON, COD, IMP, QST, EXP, PRF, TVS, ADP).
@@ -382,39 +385,65 @@ impl Corpus {
         }
     }
 
-    /// `score` for every entry that scores above zero: 1000 for the entry with the ID `raw`; otherwise, for each of the first
-    /// 16 words of the query, 3 when the title holds it and 1 when another text or the ID does, plus a strong exact
+    /// `score` for every entry that scores above zero: `EXACT_ID_SCORE` for the entry with the ID `raw`; for single
+    /// record-ID queries, exact-ID plus full-identifier matching without splitting prefixes; otherwise, IDF-weighted
+    /// title/body scoring across up to 16 query terms with stopword-aware minimum-term matching and a strong exact
     /// case-insensitive boost when `raw` is an identifier/symbol query (see `identifier_query`).
     pub fn scores(&self, words: &[String], raw: &str) -> Vec<(u32, Live<'_>)> {
-        let words = &words[..words.len().min(MAX_QUERY_TOKENS)];
+        if let Some(id_q) = record_id_query(raw) {
+            let mut score = vec![0u32; self.len()];
+            score.par_iter_mut().enumerate().for_each(|(i, s)| *s = self.at(i as u32).entry.identifier_boost(id_q));
+            for candidate in [id_q, raw] {
+                if candidate.is_empty() {
+                    continue;
+                }
+                let lower = candidate.to_lowercase();
+                if let Some(&i) = self.base.lower_index.get(&lower) {
+                    score[i as usize] = EXACT_ID_SCORE;
+                }
+                for (k, i) in &self.base.lower_dups {
+                    if *k == lower {
+                        score[*i as usize] = EXACT_ID_SCORE;
+                    }
+                }
+                if let Some(&i) = self.derived_lower_index.get(&lower) {
+                    score[i as usize] = EXACT_ID_SCORE;
+                }
+            }
+            return score.into_iter().enumerate().filter(|(_, s)| *s > 0).map(|(i, s)| (s, self.at(i as u32))).collect();
+        }
+
+        let mut query_terms: Vec<&str> = Vec::with_capacity(words.len().min(MAX_QUERY_TOKENS));
+        for w in words.iter().take(MAX_QUERY_TOKENS) {
+            if !w.is_empty() && !query_terms.contains(&w.as_str()) {
+                query_terms.push(w.as_str());
+            }
+        }
+        let has_informative = query_terms.iter().any(|w| !is_search_stopword(w));
+        let informative_terms = query_terms.iter().filter(|w| !has_informative || !is_search_stopword(w)).count();
+        let corpus_n = self.len().max(1) as f64;
         let base = || self.base.words.get_or_init(|| WordIndex::build(&self.base.entries));
         let derived = || self.derived_words.get_or_init(|| WordIndex::build(&self.derived));
-        let base_len = self.base.entries.len() as u32;
+        let base_len = self.base.entries.len();
         let mut score = vec![0u32; self.len()];
-        for w in words {
-            if w.is_empty() {
-                continue;
-            }
-            if is_ascii_alnum(w) {
-                if let Some((title, any)) = base().get(w) {
-                    add_postings(&mut score, 0, title, any);
+        let mut matched = vec![0u8; self.len()];
+        let mut exact_or_ident = vec![false; self.len()];
+
+        for &w in &query_terms {
+            let informative = !has_informative || !is_search_stopword(w);
+            if is_ascii_alnum(w) || !w.is_ascii() {
+                let b_post = base().get(w);
+                let d_post = (!self.derived.is_empty()).then(|| derived().get(w)).flatten();
+                let df = b_post.as_ref().map_or(0, |(_, any)| any.len()) + d_post.as_ref().map_or(0, |(_, any)| any.len());
+                if df == 0 {
+                    continue;
                 }
-                if !self.derived.is_empty()
-                    && let Some((title, any)) = derived().get(w)
-                {
-                    add_postings(&mut score, base_len as usize, title, any);
+                let (body_w, title_w) = idf_weights(corpus_n, df, informative);
+                if let Some((title, any)) = &b_post {
+                    add_postings_weighted(&mut score, &mut matched, 0, title, any, body_w, title_w, informative);
                 }
-                continue;
-            }
-            if !w.is_ascii() {
-                // Unicode tokens are indexed from `tokens` (NFKC-normalised, lowercased): lookup only.
-                if let Some((title, any)) = base().get(w) {
-                    add_postings(&mut score, 0, title, any);
-                }
-                if !self.derived.is_empty()
-                    && let Some((title, any)) = derived().get(w)
-                {
-                    add_postings(&mut score, base_len as usize, title, any);
+                if let Some((title, any)) = &d_post {
+                    add_postings_weighted(&mut score, &mut matched, base_len, title, any, body_w, title_w, informative);
                 }
                 continue;
             }
@@ -423,26 +452,78 @@ impl Corpus {
             if parts.is_empty() {
                 continue;
             }
-            score_compound(w, &parts, base(), &self.base.entries, 0, &mut score);
+            let mut hits: Vec<(usize, bool)> = Vec::new();
+            collect_compound(w, &parts, base(), &self.base.entries, 0, &mut hits);
             if !self.derived.is_empty() {
-                score_compound(w, &parts, derived(), &self.derived, base_len as usize, &mut score);
+                collect_compound(w, &parts, derived(), &self.derived, base_len, &mut hits);
+            }
+            if hits.is_empty() {
+                continue;
+            }
+            let (body_w, title_w) = idf_weights(corpus_n, hits.len(), informative);
+            for (idx, in_title) in hits {
+                score[idx] = score[idx].saturating_add(if in_title { title_w } else { body_w });
+                if informative {
+                    matched[idx] = matched[idx].saturating_add(1);
+                }
+            }
+        }
+        for (s, &m) in score.iter_mut().zip(&matched) {
+            if m > 1 {
+                *s = s.saturating_add(u32::from(m) * 2);
             }
         }
         if let Some(ident) = identifier_query(raw) {
-            score.par_iter_mut().enumerate().for_each(|(i, s)| *s = s.saturating_add(self.at(i as u32).entry.identifier_boost(ident)));
+            let boosts: Vec<u32> = (0..self.len()).into_par_iter().map(|i| self.at(i as u32).entry.identifier_boost(ident)).collect();
+            for (i, boost) in boosts.into_iter().enumerate() {
+                if boost > 0 {
+                    score[i] = score[i].saturating_add(boost);
+                    exact_or_ident[i] = true;
+                }
+            }
         }
         if !raw.is_empty() {
             let raw_lower = raw.to_lowercase();
             if let Some(&i) = self.base.lower_index.get(&raw_lower) {
                 score[i as usize] = EXACT_ID_SCORE;
+                exact_or_ident[i as usize] = true;
             }
             for (k, i) in &self.base.lower_dups {
                 if *k == raw_lower {
                     score[*i as usize] = EXACT_ID_SCORE;
+                    exact_or_ident[*i as usize] = true;
                 }
             }
             if let Some(&i) = self.derived_lower_index.get(&raw_lower) {
                 score[i as usize] = EXACT_ID_SCORE;
+                exact_or_ident[i as usize] = true;
+            }
+        }
+        if informative_terms >= 2 {
+            let min_terms = ((informative_terms as f64 * 0.6).ceil() as u8).clamp(2, informative_terms as u8);
+            let strict: Vec<(u32, Live<'_>)> = score
+                .iter()
+                .enumerate()
+                .filter(|&(i, &s)| s > 0 && (matched[i] >= min_terms || exact_or_ident[i]))
+                .map(|(i, &s)| (s, self.at(i as u32)))
+                .collect();
+            if !strict.is_empty() {
+                return strict;
+            }
+            for threshold in (1..min_terms).rev() {
+                let mut fallback: Vec<(u32, Live<'_>)> = score
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &s)| s > 0 && matched[i] >= threshold)
+                    .map(|(i, &s)| (s, self.at(i as u32)))
+                    .collect();
+                if !fallback.is_empty() {
+                    if threshold == 1 && fallback.len() > FALLBACK_SINGLE_TERM_CAP {
+                        fallback.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| crate::checker::text::locale_cmp(&a.1.id, &b.1.id)));
+                        fallback.truncate(FALLBACK_SINGLE_TERM_CAP);
+                    }
+                    return fallback;
+                }
             }
         }
         score.into_iter().enumerate().filter(|(_, s)| *s > 0).map(|(i, s)| (s, self.at(i as u32))).collect()
@@ -572,13 +653,96 @@ pub(crate) fn drop_stale_corpus(app: &crate::context::App) {
     drop(stale);
 }
 
+/// The corpus of the content in force: the one kept, or one made now. A build or a patch takes its turn among the heavy jobs
+/// (`App::heavy_turn`): a full build adds GB, and one beside a content sync took the API near its memory limit (2026-12-23).
+/// Requests never wait for the turn.
 pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
+    corpus_in(ctx, false, None)
+}
+
+/// How long the corpus made after an import waits for the corpus and content before it to be freed. Requests that started before
+/// the import keep them for a few seconds; a build that started meanwhile ran with both contents in memory and took the API past its
+/// limit (2026-12-26: from 22.4 GB, with 18-19 GB once they were freed). After this, it is made anyway, as before.
+const BEFORE_FREED_WAIT: Duration = Duration::from_secs(60);
+
+/// How the corpus made after an import waited for the one before it to be freed, for the import's log line.
+#[derive(Clone, Copy, Debug)]
+pub struct Refreshed {
+    pub waited_ms: u64,
+    pub before_freed: bool,
+}
+
+/// The corpus and content an import replaced, which the new corpus waits for to be gone (`BEFORE_FREED_WAIT`).
+struct Before {
+    repo: Weak<RepoContent>,
+    corpus: Weak<Corpus>,
+    waited: Cell<Option<Refreshed>>,
+}
+impl Before {
+    fn wait_freed(&self) {
+        let started = Instant::now();
+        loop {
+            let freed = self.repo.strong_count() == 0 && self.corpus.strong_count() == 0;
+            if freed || started.elapsed() >= BEFORE_FREED_WAIT {
+                self.waited.set(Some(Refreshed { waited_ms: started.elapsed().as_millis() as u64, before_freed: freed }));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// After an import that put new content in force, with the import's turn: the corpus requests used meanwhile was the one of the
+/// content before (`corpus` serves it while the turn is taken). It is made anew for the new content now, once, beside no other
+/// heavy job. Nothing when no request has used a corpus.
+///
+/// The old corpus, and the old content it keeps, are dropped before the new one is made: made beside them, the new one was the
+/// import's peak (+3.6 GB on 23.2 GB, 2026-12-23). Requests meanwhile find none and wait for this one (`OneMaker`). Dropped here, they
+/// can still be held by requests that started before: the new one is made once they are gone (`BEFORE_FREED_WAIT`).
+pub(crate) fn refresh_after_import(ctx: &Ctx) -> Res<Option<Refreshed>> {
+    let Some(cache) = ctx.app.state.peek::<Cache>() else { return Ok(None) };
+    let current = ctx.repo.as_ref().map(Arc::as_ptr);
+    let old = {
+        let mut kept = cache.last.lock();
+        if kept.as_ref().is_some_and(|(r, _, _)| current != Some(Arc::as_ptr(r))) { kept.take() } else { None }
+    };
+    let Some(old) = old else { return Ok(None) };
+    let before = Before { repo: Arc::downgrade(&old.0), corpus: Arc::downgrade(&old.2), waited: Cell::new(None) };
+    drop(old);
+    let _job = ctx.app.heavy_job("mcp-corpus");
+    corpus_in(ctx, true, Some(&before))?;
+    Ok(before.waited.get())
+}
+
+fn corpus_in(ctx: &Ctx, have_turn: bool, before: Option<&Before>) -> Res<Arc<Corpus>> {
     let Some(repo) = &ctx.repo else { return build(ctx, None).map(Arc::new) };
     let version = designation_version(ctx)?;
     let cache = ctx.app.state.get(Cache::default);
     // A postponed atlas is due even when no other designation follows the one that left it behind.
     let last = || cache.last.lock().as_ref().filter(|(r, v, c)| Arc::ptr_eq(r, repo) && *v == version && !c.atlas_due(ctx.now())).map(|k| k.2.clone());
-    cache.maker.get(ctx, "corpus", last, || {
+    if let Some(c) = last() {
+        return Ok(c);
+    }
+    let turn = if have_turn { None } else { ctx.app.try_heavy_turn("mcp-corpus") };
+    if turn.is_none() && !have_turn {
+        // Another heavy job has the turn. The corpus kept serves as it is meanwhile: designations that changed since, or the content an
+        // import put in force (which makes it anew at its end), show once the turn is free. A request that waited for the turn instead
+        // ran out of time, and each such request then made a corpus of its own: fifteen at once after a restart (2026-12-23).
+        let kept = cache.last.lock().as_ref().map(|(_, _, c)| c.clone());
+        if let Some(kept) = kept {
+            return Ok(kept);
+        }
+    }
+    // Without the turn and without any corpus (the first after a start), it is made beside the other job: one for all requests, as
+    // `OneMaker` shares it, and recorded as such.
+    let beside = turn.is_none() && !have_turn;
+    let _turn = turn;
+    cache.maker.get_once(ctx, "corpus", last, || {
+        // Inside the maker: requests meanwhile wait for this one rather than make their own.
+        if let Some(before) = before {
+            before.wait_freed();
+        }
+        let _beside = beside.then(|| ctx.app.heavy_job("mcp-corpus-beside"));
         let prev = cache.last.lock().as_ref().filter(|(r, _, _)| Arc::ptr_eq(r, repo)).map(|(_, _, c)| c.clone());
         let c = if let Some(prev) = prev {
             match try_patch_corpus(ctx, repo, &prev)? {
@@ -713,7 +877,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
         (prev.atlas.clone(), prev.finding_web.clone(), prev.atlas_built_at_ms)
     } else {
         let outcomes_vec: Vec<FindingOutcome> = outcomes.values().cloned().collect();
-        let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions {
+        let atlas = crate::atlas_cache::build_atlas(ctx, repo, BuildAtlasOptions {
             policy: Some(ctx.policy.clone()),
             outcomes: Some(&outcomes_vec),
             node_statuses: Some(&prev.node_statuses),
@@ -722,7 +886,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
             assessments: Some(&prev.assessments),
             live_task_states: Some(&prev.live_task_states),
             ..Default::default()
-        })?);
+        })?;
         (atlas, Arc::new(OnceLock::new()), now_ms)
     };
 
@@ -981,14 +1145,24 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
                 }
             }
             "node" => now.0 = derived_all.nodes.get(&e.id).and_then(Value::as_str).map(str::to_owned),
+            "graveyard" => {
+                let amnesty = crate::checker::derive::is_amnesty_promoted_graveyard(&e.record)
+                    && e.record.str("promoted_to_finding").is_some_and(|s| !s.is_empty());
+                let state = if amnesty {
+                    "superseded-by-finding"
+                } else {
+                    derived_all.nodes.get(&e.id).and_then(Value::as_str).unwrap_or("accepted")
+                };
+                now.0 = Some(state.to_owned());
+            }
             _ => {}
         }
     }
     let (derived, derived_index, derived_lower_index, derived_incoming) = build_derived_entries(&base, &derived_all.graveyard);
-    let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions {
+    let atlas = crate::atlas_cache::build_atlas(ctx, repo, BuildAtlasOptions {
         policy: Some(ctx.policy.clone()), outcomes: Some(&derived_all.findings), node_statuses: Some(&derived_all.nodes), follow_ups: Some(&base.follow_ups), dctx: Some(&assessment),
         assessments: Some(&derived_all.assessments), live_task_states: Some(&live_task_states), ..Default::default()
-    })?);
+    })?;
     Ok(Corpus {
         live, derived, derived_index, derived_lower_index, derived_incoming, derived_words: OnceLock::new(), outcomes, follow_up_tasks,
         live_task_states: Arc::new(live_task_states), node_statuses: Arc::new(derived_all.nodes), assessments: Arc::new(derived_all.assessments),
@@ -1004,10 +1178,67 @@ pub const MAX_QUERY_TOKENS: usize = 16;
 
 /// Exact record-ID score (case-insensitive).
 const EXACT_ID_SCORE: u32 = 1000;
-/// Identifier/symbol boosts, each above the maximum tokenized word score (`MAX_QUERY_TOKENS * 3`).
-const IDENTIFIER_ID_BOOST: u32 = 400;
-const IDENTIFIER_TITLE_BOOST: u32 = 240;
-const IDENTIFIER_FIELD_BOOST: u32 = 120;
+/// Identifier/symbol boosts, each above typical tokenized word scores while staying below `EXACT_ID_SCORE`.
+const IDENTIFIER_ID_BOOST: u32 = 500;
+const IDENTIFIER_TITLE_BOOST: u32 = 300;
+const IDENTIFIER_FIELD_BOOST: u32 = 180;
+/// Bounded fallback cap when a multi-term query has zero conjunctive hits and falls back to single-term matches.
+const FALLBACK_SINGLE_TERM_CAP: usize = 100;
+
+/// Common English stopwords (3+ ASCII letters) ignored when counting distinct matched query terms.
+const SEARCH_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "where", "what", "which", "who",
+    "how", "why", "does", "did", "not", "are", "was", "were", "been", "being", "can", "could", "should",
+    "would", "will", "may", "might", "must", "shall", "has", "have", "had", "having", "its", "their", "our",
+    "your", "they", "them", "these", "those", "there", "here", "then", "than", "also", "only", "just",
+    "more", "most", "some", "any", "all", "each", "both", "few", "many", "much", "other", "such", "own",
+    "same", "very", "too", "about", "above", "after", "again", "against", "between", "before", "below",
+    "under", "over", "through", "during", "without", "within", "across", "along", "around", "onto", "upon",
+    "per", "via", "but", "nor", "yet", "because", "while", "until", "unless", "although", "though",
+    "whether", "either", "neither",
+];
+
+fn is_search_stopword(w: &str) -> bool {
+    SEARCH_STOPWORDS.contains(&w)
+}
+
+/// Whether `raw` is a single record-ID query (e.g. `FND-000001`, `LEAD-auto-FND-000001-1`, `GRV-012345`, `SPC-fxmss`),
+/// matched without splitting on hyphens into generic prefix tokens.
+pub fn record_id_query(raw: &str) -> Option<&str> {
+    const KNOWN_PREFIXES: &[&str] = &[
+        "fnd", "rev", "dec", "wdr", "cov", "task", "lead", "grv", "pin", "spc", "con", "cod", "imp", "qst",
+        "exp", "prf", "tvs", "adp", "dig", "top", "dos", "ask", "imn", "lse", "mis", "bug",
+    ];
+    let mut s = raw.trim();
+    for q in ['"', '`', '\''] {
+        s = s.strip_prefix(q).and_then(|x| x.strip_suffix(q)).unwrap_or(s);
+    }
+    if s.is_empty() || !s.is_ascii() || s.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let valid_tail = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if s.len() > 10 && s[..10].eq_ignore_ascii_case("lead-auto-") && valid_tail(&s[10..]) {
+        return Some(s);
+    }
+    let (prefix, rest) = s.split_once('-')?;
+    if !(2..=5).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_alphabetic()) || !valid_tail(rest) {
+        return None;
+    }
+    let upper_prefix = prefix.bytes().all(|b| b.is_ascii_uppercase());
+    let known_prefix = KNOWN_PREFIXES.iter().any(|p| prefix.eq_ignore_ascii_case(p));
+    (upper_prefix || known_prefix).then_some(s)
+}
+
+/// IDF-weighted `(body_weight, title_weight)` for one query term given corpus size `N` and posting-list `df`.
+fn idf_weights(corpus_n: f64, df: usize, informative: bool) -> (u32, u32) {
+    if !informative {
+        return (1, 2);
+    }
+    let idf = ((corpus_n + 1.0) / (df as f64 + 0.5)).ln().max(0.1);
+    let body_w = (idf * 0.8).round().clamp(1.0, 6.0) as u32;
+    let title_w = (idf * 2.0).round().clamp(f64::from(body_w) + 1.0, 14.0) as u32;
+    (body_w, title_w)
+}
 
 /// Whether `raw` is a single identifier/symbol-like query (snake_case, camelCase, path, symbol or ID), and its trimmed
 /// form. Plain multi-word prose and plain single lowercase words take tokenized search only.
@@ -1122,13 +1353,41 @@ fn intersect_sorted(lists: &[&[u32]]) -> Vec<u32> {
     out
 }
 
-/// The entries with a word in the title, and those with it anywhere.
-type Postings = FxHashMap<u64, (Vec<u32>, Vec<u32>)>;
+/// The entries with a word in the title, and those with it anywhere, in ascending order.
+type Postings = (Vec<u32>, Vec<u32>);
+
+/// The words of one shard. Most words are in one entry, and a list of its own for each took more memory than the numbers in it:
+/// here all lists of a shard are in one piece, and a word has its place there.
+#[derive(Default)]
+struct Shard {
+    /// Word -> where its title list starts, where that ends and its list of all entries starts, and where that ends.
+    places: FxHashMap<u64, [u32; 3]>,
+    lists: Vec<u8>,
+}
+
+impl Shard {
+    fn of(words: FxHashMap<u64, (Packed, Packed)>) -> Shard {
+        let mut out = Shard { places: FxHashMap::with_capacity_and_hasher(words.len(), FxBuildHasher), lists: vec![] };
+        let end = |lists: &Vec<u8>| u32::try_from(lists.len()).expect("a shard of the word index is below 4 GiB");
+        for (word, (title, any)) in words {
+            let start = end(&out.lists);
+            out.lists.extend_from_slice(&title.bytes);
+            let middle = end(&out.lists);
+            out.lists.extend_from_slice(&any.bytes);
+            out.places.insert(word, [start, middle, end(&out.lists)]);
+        }
+        out.lists.shrink_to_fit();
+        out
+    }
+}
 
 /// Word -> entries, for ASCII alphanumeric words, compound hyphenated/underscored identifiers
 /// (`FND-081361`, `TASK-083132`, `ossl_ed448_pubkey_verify`), and every Unicode token `tokens` emits
 /// (NFKC-normalised and lowercased). Words are kept as 64-bit hashes.
-struct WordIndex(Vec<Postings>);
+struct WordIndex(Vec<Shard>);
+
+/// Entries whose words are listed at a time while the index is built. The lists of all entries at once took 2.8 GB (2026-12-28).
+const WORDS_BATCH: usize = 8192;
 
 fn hash(word: &[u8]) -> u64 {
     let mut h = FxHasher::default();
@@ -1138,76 +1397,94 @@ fn hash(word: &[u8]) -> u64 {
 
 impl WordIndex {
     fn build(entries: &[Entry]) -> WordIndex {
-        let words: Vec<(Vec<u64>, Vec<u64>)> = entries.par_iter().map(|e| {
-            let collect = |texts: &mut dyn Iterator<Item = &str>| {
-                let mut v = vec![];
-                texts.for_each(|t| {
-                    let lower = t.to_lowercase();
-                    ascii_runs(&lower, |w| v.push(hash(w)));
-                    ident_runs(&lower, |w| v.push(hash(w)));
-                    if !t.is_ascii() {
-                        tokens(t).iter().for_each(|w| v.push(hash(w.as_bytes())));
-                    }
-                });
-                v.sort_unstable();
-                v.dedup();
-                v
-            };
-            (collect(&mut std::iter::once(e.title())), collect(&mut std::iter::once(e.id.as_str()).chain(e.texts().map(|(_, t)| t))))
-        }).collect();
-        WordIndex((0..SHARDS).into_par_iter().map(|shard| {
-            let mut m = Postings::with_hasher(FxBuildHasher);
-            let mine = |w: &&u64| (**w >> 59) as usize == shard;
-            for (i, (title, any)) in words.iter().enumerate() {
-                any.iter().filter(mine).for_each(|w| m.entry(*w).or_default().1.push(i as u32));
-                title.iter().filter(mine).for_each(|w| m.entry(*w).or_default().0.push(i as u32));
-            }
-            m.values_mut().for_each(|(title, any)| { title.shrink_to_fit(); any.shrink_to_fit() });
-            m
-        }).collect())
+        let mut shards: Vec<FxHashMap<u64, (Packed, Packed)>> = (0..SHARDS).map(|_| FxHashMap::default()).collect();
+        for (batch, entries) in entries.chunks(WORDS_BATCH).enumerate() {
+            let words: Vec<(Vec<u64>, Vec<u64>)> = entries.par_iter().map(|e| {
+                let collect = |texts: &mut dyn Iterator<Item = &str>| {
+                    let mut v = vec![];
+                    texts.for_each(|t| {
+                        let lower = t.to_lowercase();
+                        ascii_runs(&lower, |w| v.push(hash(w)));
+                        ident_runs(&lower, |w| v.push(hash(w)));
+                        if !t.is_ascii() {
+                            tokens(t).iter().for_each(|w| v.push(hash(w.as_bytes())));
+                        }
+                    });
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                };
+                (collect(&mut std::iter::once(e.title())), collect(&mut std::iter::once(e.id.as_str()).chain(e.texts().map(|(_, t)| t))))
+            }).collect();
+            shards.par_iter_mut().enumerate().for_each(|(shard, m)| {
+                let mine = |w: &&u64| (**w >> 59) as usize == shard;
+                for (i, (title, any)) in words.iter().enumerate() {
+                    let i = (batch * WORDS_BATCH + i) as u32;
+                    any.iter().filter(mine).for_each(|w| m.entry(*w).or_default().1.push(i));
+                    title.iter().filter(mine).for_each(|w| m.entry(*w).or_default().0.push(i));
+                }
+            });
+        }
+        WordIndex(shards.into_par_iter().map(Shard::of).collect())
     }
-    fn get_bytes(&self, word: &[u8]) -> Option<&(Vec<u32>, Vec<u32>)> {
+    fn get_bytes(&self, word: &[u8]) -> Option<Postings> {
         let h = hash(word);
-        self.0[(h >> 59) as usize].get(&h)
+        let shard = &self.0[(h >> 59) as usize];
+        let [start, middle, end] = shard.places.get(&h)?.map(|n| n as usize);
+        Some((unpack(&shard.lists[start..middle]), unpack(&shard.lists[middle..end])))
     }
-    fn get(&self, word: &str) -> Option<&(Vec<u32>, Vec<u32>)> {
+    fn get(&self, word: &str) -> Option<Postings> {
         self.get_bytes(word.as_bytes())
     }
 }
 
-/// Add one posting list to `score` at `offset`.
-fn add_postings(score: &mut [u32], offset: usize, title: &[u32], any: &[u32]) {
-    any.iter().for_each(|i| score[offset + *i as usize] += 1);
-    title.iter().for_each(|i| score[offset + *i as usize] += 2);
+/// Add one posting list to `score` and `matched` at `offset` using IDF weights.
+fn add_postings_weighted(score: &mut [u32], matched: &mut [u8], offset: usize, title: &[u32], any: &[u32], body_w: u32, title_w: u32, informative: bool) {
+    let title_extra = title_w.saturating_sub(body_w);
+    for &i in any {
+        let idx = offset + i as usize;
+        score[idx] = score[idx].saturating_add(body_w);
+        if informative {
+            matched[idx] = matched[idx].saturating_add(1);
+        }
+    }
+    for &i in title {
+        let idx = offset + i as usize;
+        score[idx] = score[idx].saturating_add(title_extra);
+    }
 }
 
-/// Score a compound ASCII query against one index (static or derived).
-fn score_compound(word: &str, parts: &[&[u8]], index: &WordIndex, entries: &[Entry], offset: usize, score: &mut [u32]) {
+/// Collect `(global_entry_idx, in_title)` matches for a compound ASCII query against one index (static or derived).
+fn collect_compound(word: &str, parts: &[&[u8]], index: &WordIndex, entries: &[Entry], offset: usize, out: &mut Vec<(usize, bool)>) {
     let exact = is_ascii_ident(word).then(|| index.get(word)).flatten();
-    if let Some((exact_title, exact_any)) = exact {
-        add_postings(score, offset, exact_title, exact_any);
+    let (exact_title, exact_any) = exact.as_ref().map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+    for &entry_idx in exact_any {
+        out.push((offset + entry_idx as usize, exact_title.binary_search(&entry_idx).is_ok()));
     }
     // Every entry matching `has_word(_, w)` MUST contain every maximal `[a-z0-9]` run in `w`.
     // Intersect the parts' posting lists so compound/hyphenated/underscored queries stay O(min posting list).
-    let part_postings: Option<Vec<&(Vec<u32>, Vec<u32>)>> = parts.iter().map(|p| index.get_bytes(p)).collect();
+    let part_postings: Option<Vec<Postings>> = parts.iter().map(|p| index.get_bytes(p)).collect();
     let Some(part_postings) = part_postings else { return };
     let any_lists: Vec<&[u32]> = part_postings.iter().map(|(_, any)| any.as_slice()).collect();
     let candidates = intersect_sorted(&any_lists);
-    let (exact_title, exact_any) = exact.map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
     for entry_idx in candidates {
         if exact_title.binary_search(&entry_idx).is_ok() {
             continue;
         }
         if exact_any.binary_search(&entry_idx).is_ok() {
-            // Already got +1 from exact_any; only check if `w` also appears as a sub-identifier in title.
             if part_postings.iter().all(|(t, _)| t.binary_search(&entry_idx).is_ok())
                 && has_word(&entries[entry_idx as usize].title().to_lowercase(), word)
             {
-                score[offset + entry_idx as usize] += 2;
+                if let Some(pos) = out.iter().position(|(idx, _)| *idx == offset + entry_idx as usize) {
+                    out[pos].1 = true;
+                }
             }
             continue;
         }
-        score[offset + entry_idx as usize] += entries[entry_idx as usize].score_word(word);
+        let s = entries[entry_idx as usize].score_word(word);
+        if s > 0 {
+            out.push((offset + entry_idx as usize, s >= 3));
+        }
     }
 }
 
@@ -1339,12 +1616,32 @@ mod tests {
             "text": { "title": "Naïve ﬁeld notes", "body": "Kōan and the counter" },
         }));
         let index = WordIndex::build(&[entry]);
-        let postings = |w: &str| index.get(w).map(|(title, any)| (title.as_slice(), any.as_slice()));
-        assert_eq!(postings("naïve"), Some((&[0][..], &[0][..])));
-        assert_eq!(postings("field"), Some((&[0][..], &[0][..])));
-        assert_eq!(postings("kōan"), Some((&[][..], &[0][..])));
-        assert_eq!(postings("counter"), Some((&[][..], &[0][..])));
+        let postings = |w: &str| index.get(w);
+        assert_eq!(postings("naïve"), Some((vec![0], vec![0])));
+        assert_eq!(postings("field"), Some((vec![0], vec![0])));
+        assert_eq!(postings("kōan"), Some((vec![], vec![0])));
+        assert_eq!(postings("counter"), Some((vec![], vec![0])));
         assert!(index.get("absent").is_none());
+    }
+
+    /// Over several batches, every word has the entries that a plain walk over them finds, in order.
+    #[test]
+    fn word_index_lists_agree_with_a_plain_walk() {
+        let title = |i: usize| format!("part{} every", i % 7);
+        let body = |i: usize| format!("word{} only-{i} {}", i % 300, if i.is_multiple_of(5_000) { "rare" } else { "" });
+        let n = 2 * WORDS_BATCH + 100;
+        let entries: Vec<Entry> = (0..n).map(|i| Entry::from_json(&json!({ "id": format!("GRV-{i}"), "kind": "graveyard", "text": { "title": title(i), "body": body(i) } }))).collect();
+        let index = WordIndex::build(&entries);
+        for word in ["every", "part0", "part6", "word0", "word299", "rare", "only", "only-0", "only-8191", "only-8192", "only-16483", "grv-16384", "absent"] {
+            let has = |text: String| text.split(' ').any(|w| w == word || w.split('-').any(|w| w == word));
+            let titles: Vec<u32> = (0..n).filter(|&i| has(title(i))).map(|i| i as u32).collect();
+            let any: Vec<u32> = (0..n).filter(|&i| has(title(i)) || has(body(i)) || format!("grv-{i}") == word).map(|i| i as u32).collect();
+            assert_eq!(index.get(word), (!any.is_empty()).then_some((titles, any)), "{word}");
+        }
+        let mut packed = Packed::default();
+        let numbers = [0, 0, 1, 127, 128, 255, 16_384, 2_097_152, u32::MAX];
+        numbers.iter().for_each(|&i| packed.push(i));
+        assert_eq!(unpack(&packed.bytes), numbers);
     }
 
     #[test]

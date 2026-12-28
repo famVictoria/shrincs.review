@@ -28,7 +28,7 @@ describe("the shipped policy", () => {
 
   it("offers work: the window, the pool of questions, review debt, and who repeats what", () => {
     expect(policy.dispatch).toMatchObject({
-      version: "dispatch-17", allow_backlog_claim: true, question_pick_delay_minutes: 120, already_reported_retire_after: 3,
+      version: "dispatch-17", allow_backlog_claim: true, question_pick_delay_minutes: 120, already_reported_retire_after: 3, deprioritize_already_reported: true,
       mcp_validate_draft_task_targets: true,
       active_window: {
         enabled: true, size: 1000, refill_below: 500, kinds: ["lead-research"], check_interval_seconds: 15,
@@ -45,7 +45,7 @@ describe("the shipped policy", () => {
       per_person_area_cooldown_hours: 24, area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5, recycle_productive_areas: true,
     });
     expect(policy.points).toMatchObject({
-      version: "points-12",
+      version: "points-13",
       question_batch_full: 125,
       informational_finding_daily_cap: 600,
       informational_finding_daily_cap_since: "2026-12-19",

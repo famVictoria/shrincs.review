@@ -2,6 +2,8 @@
 //! Not ported: `validateFollowUps` and the gate's checks (part 3).
 use super::{envelope::envelope, issues::{Issue, err}, model::{RecordFile, RepoContent}, policy::Policy, text::{locale_cmp, tokens}};
 use crate::{context::Ctx, js, util::{Res, numbers, strings}};
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
 use unicode_normalization::UnicodeNormalization;
@@ -115,22 +117,83 @@ pub fn derive_follow_ups(repo: &RepoContent) -> Vec<DerivedLead> {
     out
 }
 
-/// ADR 0033: which open follow-ups become tasks on import. Proposed (not promoted) only; dedupe by normalised question
-/// (first wins); at most `auto_tasks_per_person_per_day` per first asker per UTC day unless bypassed by a campaign.
+/// ADR 0033 + #150029: which open follow-ups become tasks on import. Proposed (not promoted) only; deduped with
+/// `PreparedSimilarity` token-Jaccard similarity against earlier accepted follow-ups (and, when `repo` is provided,
+/// against merged findings, graveyard records, and tasks on overlapping targets); at most
+/// `auto_tasks_per_person_per_day` per first asker per UTC day unless bypassed by a campaign.
 /// Deterministic over the merged tree.
-///
-/// `bypass_daily_cap`: derived lead IDs that bypass `auto_tasks_per_person_per_day` (budgeted campaign waves); `exclude`:
-/// those that get no task (tasks at or beyond `max_follow_up_depth`).
-pub fn auto_task_follow_ups(leads: &[DerivedLead], p: &FollowUpPolicy, bypass_daily_cap: &HashSet<String>, exclude: &HashSet<String>) -> Res<Vec<DerivedLead>> {
+pub fn select_follow_up_indices(
+    leads: &[DerivedLead],
+    repo: Option<&RepoContent>,
+    p: &FollowUpPolicy,
+    bypass_daily_cap: &HashSet<String>,
+    exclude: &HashSet<String>,
+) -> Vec<usize> {
     if !p.auto_task {
-        return Ok(vec![]);
+        return Vec::new();
     }
-    let mut seen = HashSet::new();
+    select_prepared(leads, &prepare_selection(leads, repo, p), p, bypass_daily_cap, exclude)
+}
+
+/// What the selection reads of the leads and the merged records, which the content and the similarity rule alone decide. An
+/// import makes it before it takes the writer: comparing texts there held up all other writes for 14 s (2026-12-28).
+pub struct PreparedSelection {
+    rule: (u64, u64),
+    /// Per lead its question and title; None for one that is not proposed, has no text, or repeats a merged record on one of its
+    /// targets.
+    texts: Vec<Option<[Text; 2]>>,
+}
+
+fn similarity_rule(p: &FollowUpPolicy) -> (u64, u64) {
+    (p.similarity.to_bits(), p.min_tokens.to_bits())
+}
+
+/// `prepare_selection` of `follow_up_leads(repo)`, kept with the content.
+pub fn prepared_selection(repo: &RepoContent, p: &FollowUpPolicy) -> Arc<PreparedSelection> {
+    let of = || prepare_selection(&follow_up_leads(repo).0, Some(repo), p);
+    let kept = repo.memo.get(of);
+    if kept.rule == similarity_rule(p) { kept } else { Arc::new(of()) }
+}
+
+fn prepare_selection(leads: &[DerivedLead], repo: Option<&RepoContent>, p: &FollowUpPolicy) -> PreparedSelection {
+    let texts: Vec<Option<[PreparedSimilarity; 2]>> = leads.par_iter()
+        .map(|d| (d.state == "proposed").then(|| [&d.question, &d.title].map(|t| PreparedSimilarity::new(t))).filter(|t| !t.iter().all(PreparedSimilarity::is_empty)))
+        .collect();
+    let mut ids = TextIds::default();
+    let mut texts: Vec<Option<[Text; 2]>> = texts.into_iter().map(|t| t.map(|t| t.map(|t| ids.text(t)))).collect();
+    if let Some(repo) = repo {
+        let wanted = leads.iter().zip(&texts).filter(|(_, t)| t.is_some()).flat_map(|(d, _)| d.targets.iter().map(String::as_str)).filter(|t| !t.is_empty()).collect();
+        let corpus = build_follow_up_corpus_by_target(repo, &wanted, &mut ids);
+        texts.par_iter_mut().zip(leads).for_each(|(text, d)| {
+            let repeats = |[question, title]: &[Text; 2]| {
+                d.targets.iter().filter_map(|t| corpus.get(t.as_str())).any(|pool| pool.matches(question, p) || pool.matches(title, p))
+            };
+            if text.as_ref().is_some_and(repeats) {
+                *text = None;
+            }
+        });
+    }
+    PreparedSelection { rule: similarity_rule(p), texts }
+}
+
+/// `select_follow_up_indices` of the leads that `prepared` was made from.
+pub fn select_prepared(
+    leads: &[DerivedLead],
+    prepared: &PreparedSelection,
+    p: &FollowUpPolicy,
+    bypass_daily_cap: &HashSet<String>,
+    exclude: &HashSet<String>,
+) -> Vec<usize> {
+    if !p.auto_task {
+        return Vec::new();
+    }
+    assert_eq!(leads.len(), prepared.texts.len(), "prepared from other follow-ups");
+    let mut accepted = SimilarityPool::default();
     let mut per_day: HashMap<(Option<i64>, String), i64> = HashMap::new();
-    let mut out = vec![];
-    for d in leads.iter().filter(|d| d.state == "proposed" && !exclude.contains(&d.id)) {
-        let key = Some(normalise_text(&d.question)).filter(|k| !k.is_empty()).unwrap_or_else(|| normalise_text(&d.title));
-        if key.is_empty() || !seen.insert(key) {
+    let mut out = Vec::new();
+    for (idx, (d, texts)) in leads.iter().zip(&prepared.texts).enumerate() {
+        let Some([question, title]) = texts.as_ref().filter(|_| !exclude.contains(&d.id)) else { continue };
+        if accepted.matches(question, p) || accepted.matches(title, p) {
             continue;
         }
         if !bypass_daily_cap.contains(&d.id) {
@@ -140,9 +203,162 @@ pub fn auto_task_follow_ups(leads: &[DerivedLead], p: &FollowUpPolicy, bypass_da
             }
             *n += 1;
         }
-        out.push(d.clone());
+        accepted.insert(question);
+        accepted.insert(title);
+        out.push(idx);
     }
-    Ok(out)
+    out
+}
+
+/// ADR 0033: which open follow-ups become tasks on import. Proposed (not promoted) only; dedupe with
+/// `PreparedSimilarity` token-Jaccard similarity (first wins); at most `auto_tasks_per_person_per_day` per first
+/// asker per UTC day unless bypassed by a campaign. Deterministic over the merged tree.
+///
+/// `bypass_daily_cap`: derived lead IDs that bypass `auto_tasks_per_person_per_day` (budgeted campaign waves); `exclude`:
+/// those that get no task (tasks at or beyond `max_follow_up_depth`).
+pub fn auto_task_follow_ups(leads: &[DerivedLead], p: &FollowUpPolicy, bypass_daily_cap: &HashSet<String>, exclude: &HashSet<String>) -> Res<Vec<DerivedLead>> {
+    Ok(select_follow_up_indices(leads, None, p, bypass_daily_cap, exclude).into_iter().map(|i| leads[i].clone()).collect())
+}
+
+/// Same as [`auto_task_follow_ups`], additionally screening proposed follow-ups against merged findings, graveyard
+/// records, and tasks on overlapping targets via `PreparedSimilarity` (#150029).
+pub fn auto_task_follow_ups_in_repo(
+    leads: &[DerivedLead],
+    repo: &RepoContent,
+    p: &FollowUpPolicy,
+    bypass_daily_cap: &HashSet<String>,
+    exclude: &HashSet<String>,
+) -> Res<Vec<DerivedLead>> {
+    Ok(select_follow_up_indices(leads, Some(repo), p, bypass_daily_cap, exclude).into_iter().map(|i| leads[i].clone()).collect())
+}
+
+/// A `PreparedSimilarity` with numbers for its texts, from one `TextIds`.
+#[derive(Clone)]
+struct Text {
+    /// The number of the normalised text; None without letters or digits.
+    norm: Option<u32>,
+    /// The numbers of its words, ascending.
+    words: Box<[u32]>,
+}
+
+/// The number of each word and of each normalised text, in the order of first use.
+#[derive(Default)]
+struct TextIds {
+    words: FxHashMap<String, u32>,
+    norms: FxHashMap<String, u32>,
+}
+
+impl TextIds {
+    fn text(&mut self, t: PreparedSimilarity) -> Text {
+        let number = |of: &mut FxHashMap<String, u32>, t: String| {
+            let next = of.len() as u32;
+            *of.entry(t).or_insert(next)
+        };
+        let mut words: Box<[u32]> = t.tokens.into_iter().map(|w| number(&mut self.words, w)).collect();
+        words.sort_unstable();
+        Text { norm: (!t.norm.is_empty()).then(|| number(&mut self.norms, t.norm)), words }
+    }
+}
+
+/// Texts that `matches` compares a candidate with, by the rule of `PreparedSimilarity::matches_prepared`.
+#[derive(Default)]
+struct SimilarityPool {
+    norms: FxHashSet<u32>,
+    /// By word: the items with that word.
+    by_word: FxHashMap<u32, Vec<u32>>,
+    /// Per item, its words.
+    items: Vec<Box<[u32]>>,
+}
+
+impl SimilarityPool {
+    fn insert(&mut self, item: &Text) {
+        if !item.norm.is_some_and(|n| self.norms.insert(n)) {
+            return;
+        }
+        let idx = self.items.len() as u32;
+        for &w in &item.words {
+            self.by_word.entry(w).or_default().push(idx);
+        }
+        self.items.push(item.words.clone());
+    }
+
+    /// Looks up the candidate's rarest words first, and stops where no item that is still unseen can reach the similarity.
+    /// The lists of common words name almost every item: with them, an import takes time by the square of the follow-ups.
+    fn matches(&self, candidate: &Text, p: &FollowUpPolicy) -> bool {
+        let Some(norm) = candidate.norm else { return false };
+        if self.norms.contains(&norm) {
+            return true;
+        }
+        let n = candidate.words.len();
+        if (n as f64) < p.min_tokens {
+            return false;
+        }
+        let enough = |shared: usize, m: usize| shared as f64 / (n + m - shared) as f64 >= p.similarity;
+        let mut rarest: Vec<&[u32]> = candidate.words.iter().filter_map(|w| self.by_word.get(w)).map(Vec::as_slice).collect();
+        rarest.sort_unstable_by_key(|l| l.len());
+        for (i, list) in rarest.iter().enumerate() {
+            // An item that is in none of the lists before shares at most the words from here on.
+            let most = rarest.len() - i;
+            if !enough(most, most) {
+                break;
+            }
+            for &idx in *list {
+                let item = &self.items[idx as usize];
+                let m = item.len();
+                if (m as f64) >= p.min_tokens && enough(most.min(m), m) && enough(shared_words(&candidate.words, item), m) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// How many numbers two ascending lists have in common.
+fn shared_words(a: &[u32], b: &[u32]) -> usize {
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => (i, j, n) = (i + 1, j + 1, n + 1),
+        }
+    }
+    n
+}
+
+fn build_follow_up_corpus_by_target(repo: &RepoContent, wanted: &HashSet<&str>, ids: &mut TextIds) -> HashMap<String, SimilarityPool> {
+    let mut by_target: HashMap<String, SimilarityPool> = HashMap::new();
+    if wanted.is_empty() {
+        return by_target;
+    }
+    let redacted = |d: &Arc<RecordFile>| d.str("kind") == Some("redaction") || d.str("outcome") == Some("redacted");
+    let mut index_record = |r: &RecordFile, keys: &[&str]| {
+        let overlap: Vec<String> = r.strings("targets").into_iter().filter(|t| wanted.contains(t.as_str())).collect();
+        if overlap.is_empty() {
+            return;
+        }
+        let prepared: Vec<Text> = keys.iter().filter_map(|k| r.str(k)).map(PreparedSimilarity::new).filter(|t| !t.is_empty()).map(|t| ids.text(t)).collect();
+        if prepared.is_empty() {
+            return;
+        }
+        for target in overlap {
+            let pool = by_target.entry(target).or_default();
+            for item in &prepared {
+                pool.insert(item);
+            }
+        }
+    };
+    for b in repo.findings.iter().filter(|b| b.withdrawal.is_none() && !b.decisions.iter().any(redacted)) {
+        index_record(&b.finding, &["title", "claim"]);
+    }
+    for g in &repo.graveyard {
+        index_record(g, &["title", "summary", "what_was_tried"]);
+    }
+    for t in repo.tasks.iter().filter(|t| !js::truthy(t.get("retired"))) {
+        index_record(t, &["title"]);
+    }
+    by_target
 }
 
 /// The public form of derived leads, with contributor text enveloped. `boundary`: None draws one, also when there is no lead.
@@ -172,6 +388,71 @@ pub fn jaccard(a: &[String], b: &[String]) -> f64 {
     }
     let shared = a.iter().filter(|t| b.contains(t)).count();
     shared as f64 / (a.len() + b.len() - shared) as f64
+}
+
+/// Pre-normalised & pre-tokenized needle for repeated `similar` comparisons against a large corpus.
+#[derive(Clone)]
+pub struct PreparedSimilarity {
+    norm: String,
+    tokens: Vec<String>,
+}
+
+impl PreparedSimilarity {
+    pub fn new(text: &str) -> Self {
+        let norm = normalise_text(text);
+        let toks = if norm.is_empty() { vec![] } else { tokens(text) };
+        Self { norm, tokens: toks }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.norm.is_empty()
+    }
+
+    /// The normalised text.
+    pub fn norm(&self) -> &str {
+        &self.norm
+    }
+
+    /// Its distinct words.
+    pub fn tokens(&self) -> &[String] {
+        &self.tokens
+    }
+
+    /// Mathematically equivalent to `similar(a, b, p)` when both texts are pre-prepared.
+    pub fn matches_prepared(&self, other: &PreparedSimilarity, p: &FollowUpPolicy) -> bool {
+        if self.norm.is_empty() || other.norm.is_empty() {
+            return false;
+        }
+        if self.norm == other.norm {
+            return true;
+        }
+        if (self.tokens.len() as f64) < p.min_tokens || (other.tokens.len() as f64) < p.min_tokens {
+            return false;
+        }
+        jaccard(&self.tokens, &other.tokens) >= p.similarity
+    }
+
+    /// Mathematically equivalent to `similar(other, original, p)` without re-normalising/re-tokenizing `original`.
+    pub fn matches(&self, other: &str, p: &FollowUpPolicy) -> bool {
+        if self.norm.is_empty() {
+            return false;
+        }
+        let nb = normalise_text(other);
+        if nb.is_empty() {
+            return false;
+        }
+        if self.norm == nb {
+            return true;
+        }
+        if (self.tokens.len() as f64) < p.min_tokens {
+            return false;
+        }
+        let tb = tokens(other);
+        if (tb.len() as f64) < p.min_tokens {
+            return false;
+        }
+        jaccard(&self.tokens, &tb) >= p.similarity
+    }
 }
 
 /// Two texts are duplicates when equal after normalisation, or (both long enough) token-Jaccard ≥ the threshold.
@@ -238,4 +519,45 @@ pub fn check_follow_up_task_bounds(path: &str, kind: &str, data: &Value, bounds:
         out.push(err(path, "follow-up.min", format!("follow_ups: task {id} requires at least {} follow-ups in front matter (has {count})", js::number_text(min))));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lookup by rare words finds what a comparison with every earlier item finds.
+    #[test]
+    fn similarity_pool_agrees_with_comparing_every_item() {
+        let mut seed = 7_u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for similarity in [0.0, 0.5, 0.8, 1.0] {
+            let p = FollowUpPolicy { similarity, min_tokens: 3.0, ..follow_up_policy(&Policy::default()) };
+            let (mut pool, mut ids, mut all, mut found) = (SimilarityPool::default(), TextIds::default(), Vec::<PreparedSimilarity>::new(), 0);
+            for _ in 0..600 {
+                // Half are an earlier text with up to three words changed, so that many pairs are near the limit.
+                let mut words: Vec<String> = match next(2) {
+                    0 if !all.is_empty() => all[next(all.len() as u64) as usize].tokens.clone(),
+                    _ => (0..next(14)).map(|_| format!("word{}", next(40))).collect(),
+                };
+                for _ in 0..next(4) {
+                    if !words.is_empty() {
+                        let at = next(words.len() as u64) as usize;
+                        words[at] = format!("word{}", next(60));
+                    }
+                }
+                let text = PreparedSimilarity::new(&words.join(" "));
+                let expected = !text.is_empty()
+                    && all.iter().any(|o| text.norm == o.norm || (text.tokens.iter().any(|t| o.tokens.contains(t)) && text.matches_prepared(o, &p)));
+                let numbered = ids.text(text.clone());
+                assert_eq!(pool.matches(&numbered, &p), expected, "{similarity} {words:?}");
+                found += usize::from(expected);
+                pool.insert(&numbered);
+                all.push(text);
+            }
+            assert!(found > 20 && found < 600, "{similarity}: {found}");
+        }
+    }
 }

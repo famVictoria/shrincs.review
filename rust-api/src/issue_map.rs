@@ -4,7 +4,7 @@
 //! availability, 2-hour question queue-only head starts, caller eligibility/quotas, and viewer-seeded anti-herd jitter.
 use crate::{
     checker::{
-        envelope::{envelope, new_boundary}, follow_ups::{derive_follow_ups, follow_up_policy}, knowledge_web::{BuildAtlasOptions, build_knowledge_atlas},
+        envelope::{envelope, new_boundary}, follow_ups::{follow_up_leads, follow_up_policy}, knowledge_web::{BuildAtlasOptions, build_knowledge_atlas},
         locus::{LocusIndex, MissionInput, SUBLAYERS, SublayerDef, build_locus_index, classify_record_mission}, model::{RepoContent, STRATA, Stratum}, schema::is_lead_auto_id,
         text::{locale_cmp, neutralize, tokens},
     },
@@ -226,11 +226,11 @@ fn repo_task_meta(ctx: &Ctx) -> Res<Arc<RepoTaskMeta>> {
     let Some(repo) = &ctx.repo else { return Ok(Arc::new(RepoTaskMeta { locus: build_locus_index(None, &ctx.policy)?, ..Default::default() })) };
     repo.memo.try_get(|| {
         let locus = build_locus_index(Some(repo), &ctx.policy)?;
-        let follow_ups = derive_follow_ups(repo);
+        let follow_ups = follow_up_leads(repo);
         let repo_task_pins = repo.tasks.iter().filter_map(|t| Some((t.str("id")?.to_owned(), t.get("pins")?.as_array()?.clone()))).collect();
         // Extract lightweight TopicRef maps once per RepoContent import and drop the full KnowledgeAtlas graph immediately
         // so 60k+ record bodies/edges are never retained on the heap.
-        let atlas = build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), follow_ups: Some(&follow_ups), ..Default::default() })?;
+        let atlas = build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), follow_ups: Some(&follow_ups.0), ..Default::default() })?;
         fn put(refs: &mut Vec<TopicRef>, r: &TopicRef) {
             if !refs.iter().any(|x| x.id == r.id) {
                 refs.push(r.clone());
@@ -281,7 +281,7 @@ fn repo_task_meta(ctx: &Ctx) -> Res<Arc<RepoTaskMeta>> {
                 words: title_words(&r.title).collect(),
             });
         }
-        let follow_up_by_id = follow_ups.into_iter().map(|f| (f.id, (f.title, f.question, f.credited.first().copied()))).collect();
+        let follow_up_by_id = follow_ups.0.iter().map(|f| (f.id.clone(), (f.title.clone(), f.question.clone(), f.credited.first().copied()))).collect();
         Ok(RepoTaskMeta {
             locus, repo_task_pins, follow_up_by_id, topics_by_task, topics_by_target, merged_records, merged_by_target, merged_by_subject,
         })
@@ -1866,7 +1866,8 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     // Evaluated once, independently of the other claimability blockers below.
     let embargo = question_pick_embargo(ctx, &row, live.now)?;
     let state = live_state(ctx, &row.id, &row.base_state, row.slots, Some(SlotCounts { active: holders.len() as i64, fulfilled }), None)?;
-    if listed(ctx, "review_kinds", &row.kind) {
+    let is_review_kind = listed(ctx, "review_kinds", &row.kind);
+    if is_review_kind {
         reasons.push("review-tasks-are-assigned-only".into());
     }
     let mut because = |state: &'static str, why: &str| {
@@ -2022,7 +2023,9 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
         "sublayer_title": indexed.map(IndexedOpenTask::sublayer_title), "topics": serialize_topics(ctx, indexed.map_or(&[], |i| &i.topics), boundary), "targets": targets, "pins": pins,
     });
     out["preview"] = json!({ "trusted": trusted, "title": wrap(&title, ""), "excerpt": wrap(&excerpt, "#excerpt") });
-    out["claim_command"] = claim_command(ctx, &row.id).into();
+    if !is_review_kind {
+        out["claim_command"] = claim_command(ctx, &row.id).into();
+    }
     if !alternatives.is_empty() {
         out["alternatives"] = alternatives.into();
     }

@@ -24,7 +24,8 @@ use crate::{
         derive::{DeriveContext, classify_reviews, current_round, derive_finding, derive_node_status}, envelope::{envelope, new_boundary}, model::{FindingBundle, RecordFile, Records, RepoContent},
         text::locale_cmp,
     },
-    context::{CallError, Ctx}, db::{bind, number}, graveyard_mission::promoted_misalignment_designations, js, people::refresh_all_tiers, settle::settle_ledger,
+    context::{CallError, Ctx}, db::{bind, number}, graveyard_mission::promoted_misalignment_designations, js, people::refresh_all_tiers, contentsync::SETTLEMENT_PART,
+    settle::{plan_settlement, post_settlement_part, settle_ledger},
     tasks::{derive_ctx, derive_ctx_without_designations, memoized_reads}, util::{Error, MIN, Ms, Object, Res, invalid, iso, not_found, sha256},
 };
 use indexmap::IndexMap;
@@ -35,12 +36,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::{collections::{BTreeSet, HashMap, HashSet}, sync::{Arc, LazyLock, Weak}};
 
-/// Hard billing caps aligned under the $1,000/month Bedrock budget (leaving a $200/month buffer): $2 per item,
-/// $30 a day and $800 a month. `AUTO_REVIEW_ITEM_CAP_USD`, `AUTO_REVIEW_DAILY_CAP_USD` and
-/// `AUTO_REVIEW_MONTHLY_CAP_USD` override positive finite values; invalid values keep these defaults.
+/// Hard billing caps (owner decision 2026-12-26): $2 per item, $1,000 a day and $10,000 a month.
+/// `AUTO_REVIEW_ITEM_CAP_USD`, `AUTO_REVIEW_DAILY_CAP_USD` and `AUTO_REVIEW_MONTHLY_CAP_USD` override
+/// positive finite values; invalid values keep these defaults.
 pub const PER_ITEM_USD: f64 = 2.0;
-pub const PER_DAY_USD: f64 = 30.0;
-pub const PER_MONTH_USD: f64 = 800.0;
+pub const PER_DAY_USD: f64 = 1_000.0;
+pub const PER_MONTH_USD: f64 = 10_000.0;
 /// Default in-flight cap matching Lambda reserved_concurrency so async invocations never pile up into 20-min timeouts.
 pub const DEFAULT_MAX_IN_FLIGHT: i64 = 20;
 /// The auto-reviewer's panel, cheapest first (owner decision 2026-12-14). The Lambda's AUTO_REVIEW_MODELS wins.
@@ -612,12 +613,29 @@ pub fn enqueue_from_import(ctx: &Ctx, repo: &RepoContent, request_id: &str) -> R
     ctx.db.tx(|| {
         // One read of the existing (object, content_hash) pairs instead of one point query per finding and node.
         let mut existing: FxHashMap<Box<str>, FxHashSet<Box<str>>> = FxHashMap::default();
-        for (object, hash) in ctx.db.all::<(String, String)>("SELECT object, content_hash FROM auto_review_jobs", [])? {
+        let mut queued: FxHashSet<Box<str>> = FxHashSet::default();
+        for (object, hash, state) in ctx.db.all::<(String, String, String)>("SELECT object, content_hash, state FROM auto_review_jobs", [])? {
+            if state == "queued" {
+                queued.insert(object.as_str().into());
+            }
             existing.entry(object.into_boxed_str()).or_default().insert(hash.into_boxed_str());
         }
         let first = existing.is_empty();
         for c in list {
             if existing.get(c.object.as_str()).is_some_and(|hashes| hashes.contains(c.hash.as_str())) {
+                if !c.open && queued.remove(c.object.as_str()) {
+                    // A previously queued object reached a decided state (e.g. peer-accepted via reviews/REV-*.md)
+                    // without changing its own content hash: clear stale queued rows so they cannot withhold
+                    // ledger settlement or waste dispatch attempts (#140000).
+                    ctx.db.run(
+                        "DELETE FROM auto_review_jobs WHERE kind = ? AND object = ? AND state = 'queued' AND attempts = 0 AND actual_micros = 0",
+                        params![c.kind, c.object],
+                    )?;
+                    ctx.db.run(
+                        "UPDATE auto_review_jobs SET state = 'skipped', updated_at = ? WHERE kind = ? AND object = ? AND state = 'queued'",
+                        params![now, c.kind, c.object],
+                    )?;
+                }
                 continue;
             }
             let state = if !c.open { "skipped" } else if first { "backlog" } else { "queued" };
@@ -633,6 +651,7 @@ pub fn enqueue_from_import(ctx: &Ctx, repo: &RepoContent, request_id: &str) -> R
                     "UPDATE auto_review_jobs SET state = 'skipped', updated_at = ? WHERE kind = ? AND object = ? AND state = 'queued'",
                     params![now, c.kind, c.object],
                 )?;
+                queued.remove(c.object.as_str());
             }
             let id = format!("ARJ-{}", ctx.random_uuid());
             ctx.db.run(INSERT_JOB, params![id, c.kind, c.object, c.hash, state, now, now])?;
@@ -2020,6 +2039,45 @@ pub fn resettle(ctx: &Ctx, request_id: &str) -> Res<i64> {
     Ok(n)
 }
 
+/// Plans made before `resettle_with_reader` settles on the writer, because the ledger moved during each of them.
+const RESETTLE_PLANS: usize = 3;
+
+/// `resettle` with the settlement worked out on a reader and posted in parts, as content sync does it (#132717). Worked out on the
+/// writer it took about 11 s after nearly every review, and held up all writes for most of the time (2026-12-27).
+pub fn resettle_with_reader(ctx: &Ctx, request_id: &str, reader: Option<&dyn Fn() -> crate::db::Db>) -> Res<i64> {
+    let Some(make_reader) = reader.filter(|_| !ctx.db.in_transaction() && !ctx.db.is_reader()) else { return resettle(ctx, request_id) };
+    let mut posted = 0;
+    for _ in 0..RESETTLE_PLANS {
+        let plan = ctx.db.released(|| {
+            let on_reader = ctx.app.ctx(make_reader());
+            let Some(repo) = on_reader.repo.clone() else { return Ok(None) };
+            let plan = plan_settlement(&on_reader, &repo);
+            on_reader.db.end_snapshot();
+            Ok(Some((repo, plan?)))
+        });
+        // An error shows again, and is reported, where the writer settles.
+        let Ok(plan) = plan else { break };
+        let Some((repo, mut plan)) = plan else { return Ok(0) };
+        let done = loop {
+            // An import may have replaced the content meanwhile: then the plan is not posted.
+            let part = post_settlement_part(&ctx.current(), &repo, &mut plan, SETTLEMENT_PART, request_id)?;
+            ctx.db.yield_lock();
+            match part {
+                Some(false) => {}
+                Some(true) => break true,
+                None => break false,
+            }
+        };
+        posted += plan.posted() as i64;
+        if done {
+            let ctx = &ctx.current();
+            ctx.db.tx(|| refresh_all_tiers(ctx, request_id))?;
+            return Ok(posted);
+        }
+    }
+    Ok(posted + resettle(&ctx.current(), request_id)?)
+}
+
 /// The `auto-review.result` event. `ev.result` is checked again here: the API does not trust the Lambda's parse any more
 /// than the model's output.
 pub fn apply_result(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
@@ -2383,7 +2441,7 @@ mod tests {
 
     #[test]
     fn caps_default_and_env_overrides_are_positive_finite() {
-        assert_eq!((PER_ITEM_USD, PER_DAY_USD, PER_MONTH_USD), (2.0, 30.0, 800.0));
+        assert_eq!((PER_ITEM_USD, PER_DAY_USD, PER_MONTH_USD), (2.0, 1_000.0, 10_000.0));
         let vars: HashMap<&str, &str> = [
             ("AUTO_REVIEW_FUNCTION_NAME", "reviewer"),
             ("AUTO_REVIEW_ITEM_CAP_USD", "1.5"),

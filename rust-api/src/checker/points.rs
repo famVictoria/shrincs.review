@@ -1312,8 +1312,32 @@ impl<'a> Objects<'a> {
             };
             add(n, event, self.accepted_at(n)?, links);
         }
+        let task_kind_by_id: HashMap<&str, &str> = self
+            .repo
+            .tasks
+            .iter()
+            .filter_map(|t| Some((t.str("id")?, t.str("kind")?)))
+            .collect();
         for g in self.repo.graveyard.iter().filter(|g| g.str("id").is_some()) {
-            let event = match g.str("kind") { Some("null-result") => "null-result-accepted", Some("failed-refutation") => "failed-refutation-accepted", _ => continue };
+            let event = match g.str("kind") {
+                Some("null-result") => "null-result-accepted",
+                Some("failed-refutation") => {
+                    // Issue #123416: downgrade `failed-refutation` graveyard payouts to `null-result-accepted`
+                    // whenever the referenced task is resolved in `repo.tasks` and is not a `refute-attempt` task
+                    // (preserving standalone fixtures that omit `repo.tasks`).
+                    let task_id = g
+                        .str("task")
+                        .filter(|t| t.starts_with("TASK-"))
+                        .or_else(|| g.str("subject").filter(|s| s.starts_with("TASK-")));
+                    let resolved_kind = task_id.and_then(|id| task_kind_by_id.get(id).copied());
+                    if resolved_kind.is_some_and(|k| k != "refute-attempt") {
+                        "null-result-accepted"
+                    } else {
+                        "failed-refutation-accepted"
+                    }
+                }
+                _ => continue,
+            };
             add(g, event, self.accepted_at(g)?, 0);
         }
         out.sort_by(|a, b| locale_cmp(&a.at, &b.at).then_with(|| locale_cmp(&a.subject, &b.subject)));
@@ -1470,6 +1494,77 @@ fn object_review_plan(
     Ok(ObjectReviewPlan { candidates, mismatched_drafts, rejected_drafts })
 }
 
+/// Whether a graveyard null-result record carries at least one decisive (`supports` | `contradicts`) verifiable
+/// evidence receipt (`method` in `null_result_verified_methods`, default `["runner", "proof"]`) whose `pin_index`
+/// points to a concrete pinned source entry (`pin` + `path`) (`points-13`).
+pub fn is_evidence_backed_null_result(data: Option<&Value>, pp: &PointsPolicy) -> bool {
+    let Some(data) = data else { return false };
+    let configured_methods: Vec<&str> = pp
+        .get("null_result_verified_methods")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let methods: &[&str] = if configured_methods.is_empty() { &["runner", "proof"] } else { &configured_methods };
+    let Some(pins) = data.get("pins").and_then(Value::as_array).filter(|p| !p.is_empty()) else { return false };
+    let Some(receipts) = data.get("evidence_receipts").and_then(Value::as_array).filter(|r| !r.is_empty()) else { return false };
+    for item in receipts {
+        let Some(r) = item.as_object() else { continue };
+        let method = r.get("method").and_then(Value::as_str).unwrap_or("");
+        let result = r.get("result").and_then(Value::as_str).unwrap_or("");
+        let Some(pin_idx_f) = r.get("pin_index").and_then(Value::as_f64) else { continue };
+        if !pin_idx_f.is_finite() || pin_idx_f.fract() != 0.0 || pin_idx_f < 0.0 {
+            continue;
+        }
+        let pin_idx = pin_idx_f as usize;
+        if !methods.contains(&method) || !matches!(result, "supports" | "contradicts") || pin_idx >= pins.len() {
+            continue;
+        }
+        let Some(pin_obj) = pins[pin_idx].as_object() else { continue };
+        let pin_id = pin_obj.get("pin").and_then(Value::as_str).map(js::trim).unwrap_or("");
+        let pin_path = pin_obj.get("path").and_then(Value::as_str).map(js::trim).unwrap_or("");
+        if !pin_id.is_empty() && !pin_path.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Piecewise marginal payout along `null_result_daily_curve` starting from `already` centipoints paid today
+/// up to `max_cap` (`points-13`). Mirrors TS `nullResultDailyCurveAward` bit-for-bit.
+pub fn null_result_daily_curve_award(already: f64, raw_cp: f64, curve: &[(f64, f64)], max_cap: f64) -> f64 {
+    if raw_cp <= 0.0 || already >= max_cap || curve.is_empty() {
+        return 0.0;
+    }
+    let mut remaining_raw = raw_cp;
+    let mut pos = already;
+    let mut earned = 0.0;
+    for &(up_to, mult) in curve {
+        if remaining_raw <= 0.0 || pos >= max_cap {
+            break;
+        }
+        if !up_to.is_finite() || !mult.is_finite() || mult <= 0.0 {
+            continue;
+        }
+        let tier_end = up_to.min(max_cap);
+        if pos >= tier_end {
+            continue;
+        }
+        let room = tier_end - pos;
+        let max_pay_here = remaining_raw * mult;
+        if max_pay_here <= room {
+            earned += max_pay_here;
+            pos += max_pay_here;
+            remaining_raw = 0.0;
+        } else {
+            earned += room;
+            pos = tier_end;
+            remaining_raw -= room / mult;
+        }
+    }
+    let rounded = round_half_even(earned);
+    js::max(0.0, js::min(rounded, js::max(0.0, max_cap - already)))
+}
+
 /// Centipoints that one person may still earn on one UTC day.
 struct DailyCap {
     cap: f64,
@@ -1530,6 +1625,27 @@ pub fn object_points(repo: &RepoContent, dctx: &DeriveContext, pp: &PointsPolicy
     let mut prior_null_by_anchor: HashMap<&str, f64> = HashMap::new();
     let [mut null_cap, mut failed_refutation_cap, mut deliverable_cap] =
         ["null_result_daily_cap", "failed_refutation_daily_cap", "deliverable_daily_cap"].map(|key| DailyCap::new(cap(pp, key)));
+    let null_curve: Vec<(f64, f64)> = pp
+        .get("null_result_daily_curve")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let obj = t.as_object()?;
+                    let up_to = obj.get("up_to")?.as_f64()?;
+                    let mult = obj.get("multiplier")?.as_f64()?;
+                    (up_to.is_finite() && up_to > 0.0 && mult.is_finite() && mult > 0.0).then_some((up_to, mult))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let null_curve_ceiling = null_curve.iter().fold(0.0_f64, |m, &(u, _)| m.max(u));
+    let null_curve_since = pp
+        .get("null_result_daily_curve_since")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' && s.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit()));
+    let null_prose_cap = num(pp, &["null_result_prose_daily_cap"]).unwrap_or(null_cap.cap);
+    let null_verified_mult = num(pp, &["null_result_verified_multiplier"]).filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0);
     // `Math.min(hi, Math.max(lo, cp))`; `cp` is the lowest amount when None.
     let in_range = |cp: Option<f64>| {
         let Some(range) = pp.get("deliverable_range").and_then(Value::as_array) else { return no_policy("deliverable_range") };
@@ -1554,7 +1670,32 @@ pub fn object_points(repo: &RepoContent, dctx: &DeriveContext, pp: &PointsPolicy
                     prior = f64::max(prior, *n);
                     *n += 1.0;
                 }
-                null_cap.pay(a, round_half_even(null_result_base_amount(prior, pp) * multiplier(&a.subject)), pp, &mut out);
+                let use_curve = !null_curve.is_empty() && null_curve_since.is_none_or(|since| a.day.as_str() >= since);
+                let verified = use_curve && is_evidence_backed_null_result(record_by_id.get(a.subject.as_str()).map(|r| &r.data), pp);
+                let total = round_half_even(null_result_base_amount(prior, pp) * multiplier(&a.subject) * if verified { null_verified_mult } else { 1.0 });
+                if use_curve {
+                    let max_cap = if verified { null_curve_ceiling } else { js::min(null_prose_cap, null_curve_ceiling) };
+                    for (cp, person) in split_half_even(total, &vec![1.0; a.authors.len()]).into_iter().zip(&a.authors) {
+                        if cp <= 0.0 {
+                            continue;
+                        }
+                        let used = null_cap.used.entry((*person, a.day.clone())).or_default();
+                        let pay = null_result_daily_curve_award(*used, cp, &null_curve, max_cap);
+                        *used += pay;
+                        if pay > 0.0 {
+                            out.push(LedgerDraft {
+                                person: *person,
+                                centipoints: pay,
+                                event: a.event.into(),
+                                subject: a.subject.clone(),
+                                policy_version: version(pp),
+                                note: None,
+                            });
+                        }
+                    }
+                } else {
+                    null_cap.pay(a, total, pp, &mut out);
+                }
                 continue;
             }
             "failed-refutation-accepted" => {
@@ -1996,5 +2137,162 @@ mod tests {
         assert_eq!(run(&[e("x", 5.0, None)], &[], false), [("reversal".into(), -5.0, note.clone())]);
         assert_eq!(run(&[e("x", 5.0, None)], &[e("x", 0.0, None)], true), [("reconcile-adjust".into(), -5.0, note)]);
         assert!(run(&[e("x", 5.0, None), e("reversal", -5.0, Some("reversal-of:x"))], &[], false).is_empty());
+    }
+
+    #[test]
+    fn failed_refutation_on_non_refute_attempt_task_downgrades_to_null_result_payout() {
+        use super::super::derive::ReviewerInfo;
+        use super::super::policy::DEFAULT_STRATA_POLICY;
+        use serde_json::json;
+
+        let make_rec = |path: &str, data: Value| Arc::new(RecordFile { path: path.into(), data, body: String::new() });
+        let policy = Policy(json!({
+            "quorum": {
+                "quorum": { "low": 2, "medium": 2 },
+                "curated_node": { "accept_supporting": 2, "reject_refuting": 2 },
+                "deliverables": { "object_reviews_required": 2, "graveyard_quorum": "low" }
+            },
+            "points": {
+                "version": "points-12",
+                "graph_node": 50,
+                "graph_link": 20,
+                "graph_daily_cap": 1000,
+                "null_result_accepted": 40,
+                "null_result_daily_cap": 600,
+                "failed_refutation_accepted": 250,
+                "failed_refutation_daily_cap": 1000,
+                "deliverable_daily_cap": 1000,
+                "deliverable_range": [300, 4000],
+                "review_matched_object": 50,
+                "review_matched_deliverable": 50,
+                "review_mismatched_object": 0,
+                "pair_cap_per_30d": 10000,
+                "mission_multipliers": { "core-protocol": 1.0, "core-consensus": 1.0, "core-node": 1.0, "auxiliary-apps": 1.0, "inventory-only": 1.0, "deprioritized": 1.0 }
+            },
+            "strata": *DEFAULT_STRATA_POLICY,
+            "tiers": { "tiers": { "T1": {}, "T2": {} } },
+            "severity": {}
+        }));
+        let rev = |id: &str, subj: &str, reviewer: i64| {
+            make_rec(
+                &format!("reviews/{id}.md"),
+                json!({
+                    "id": id, "subject": subj, "verdict": "valid", "authors": [reviewer],
+                    "created": "2026-12-20T00:00:00Z", "review_round": 1
+                }),
+            )
+        };
+        let grv = |id: &str, task: &str, author: i64| {
+            make_rec(
+                &format!("graveyard/{id}.md"),
+                json!({
+                    "id": id, "type": "graveyard", "kind": "failed-refutation", "task": task,
+                    "subject": "SPC-root", "authors": [author], "created": "2026-12-20T00:00:00Z",
+                    "links": [{ "type": "about", "target": "SPC-root" }]
+                }),
+            )
+        };
+        let repo = RepoContent {
+            baseline_current: "R4".into(),
+            tasks: vec![
+                make_rec("tasks/TASK-000001.md", json!({ "id": "TASK-000001", "kind": "lead-research" })),
+                make_rec("tasks/TASK-000002.md", json!({ "id": "TASK-000002", "kind": "refute-attempt" })),
+            ],
+            reviews: vec![
+                rev("REV-000001", "GRV-000001", 20), rev("REV-000002", "GRV-000001", 21),
+                rev("REV-000003", "GRV-000002", 20), rev("REV-000004", "GRV-000002", 21),
+                rev("REV-000005", "GRV-000003", 20), rev("REV-000006", "GRV-000003", 21),
+            ],
+            graveyard: vec![
+                grv("GRV-000001", "TASK-000001", 10),
+                grv("GRV-000002", "TASK-000002", 11),
+                grv("GRV-000003", "TASK-000999", 12),
+            ],
+            nodes: vec![make_rec("graph/spec/SPC-root.md", json!({ "id": "SPC-root", "type": "spec-section" }))],
+            ..RepoContent::default()
+        };
+        let dctx = DeriveContext {
+            policy: Arc::new(policy.clone()),
+            people: Rc::new(|_| Ok(ReviewerInfo { tier: "T2".into(), badge: false, conflicted: false })),
+            now: 0,
+            active_review_leases: None,
+            escalation_closed: None,
+            escalation_opened: None,
+            not_counted: None,
+            echo_review: None,
+            designation: None,
+            require_final_auto_review: false,
+            review_recorded_at: None,
+            human_confirmed: None,
+        };
+        let history = PointsHistory::default();
+        let paid = PaidSoFar::default();
+        let facts = ObjectPointsFacts {
+            points_locked: None,
+            finding_outcomes: None,
+            history: &history,
+            paid: &paid,
+            accepted_proof_subjects: None,
+            excluded_graveyard_subjects: None,
+        };
+        let drafts = object_points(&repo, &dctx, policy.at(&["points"]).unwrap(), facts).unwrap();
+        let author_draft = |subj: &str, person: i64| drafts.iter().find(|d| d.subject == subj && d.person == person).cloned().unwrap();
+        let d1 = author_draft("GRV-000001", 10);
+        assert_eq!(d1.event, "null-result-accepted");
+        assert_eq!(d1.centipoints, 40.0);
+        let d2 = author_draft("GRV-000002", 11);
+        assert_eq!(d2.event, "failed-refutation-accepted");
+        assert_eq!(d2.centipoints, 250.0);
+        // Standalone fixture whose task is absent from repo.tasks preserves failed-refutation-accepted.
+        let d3 = author_draft("GRV-000003", 12);
+        assert_eq!(d3.event, "failed-refutation-accepted");
+        assert_eq!(d3.centipoints, 250.0);
+    }
+
+    #[test]
+    fn points_13_evidence_backed_null_result_curve_and_prose_cap() {
+        use serde_json::json;
+
+        let pp = json!({
+            "version": "points-13",
+            "null_result_verified_methods": ["runner", "proof"],
+            "null_result_verified_multiplier": 1.25,
+            "null_result_prose_daily_cap": 400,
+            "null_result_daily_curve": [
+                { "up_to": 600, "multiplier": 1.0 },
+                { "up_to": 900, "multiplier": 0.5 },
+                { "up_to": 1200, "multiplier": 0.25 },
+                { "up_to": 1500, "multiplier": 0.1 }
+            ]
+        });
+        let pins = json!([{ "pin": "PIN-R4-net-node", "path": "src/script/p2mr.cpp" }]);
+        assert!(is_evidence_backed_null_result(
+            Some(&json!({ "pins": pins, "evidence_receipts": [{ "method": "runner", "result": "supports", "pin_index": 0 }] })),
+            &pp,
+        ));
+        assert!(is_evidence_backed_null_result(
+            Some(&json!({ "pins": pins, "evidence_receipts": [{ "method": "proof", "result": "contradicts", "pin_index": 0 }] })),
+            &pp,
+        ));
+        assert!(!is_evidence_backed_null_result(
+            Some(&json!({ "pins": pins, "evidence_receipts": [{ "method": "source", "result": "supports", "pin_index": 0 }] })),
+            &pp,
+        ));
+        assert!(!is_evidence_backed_null_result(
+            Some(&json!({ "pins": pins, "evidence_receipts": [{ "method": "runner", "result": "inconclusive", "pin_index": 0 }] })),
+            &pp,
+        ));
+        assert!(!is_evidence_backed_null_result(
+            Some(&json!({ "pins": pins, "evidence_receipts": [{ "method": "runner", "result": "supports", "pin_index": 5 }] })),
+            &pp,
+        ));
+
+        let curve = [(600.0, 1.0), (900.0, 0.5), (1200.0, 0.25), (1500.0, 0.1)];
+        assert_eq!(null_result_daily_curve_award(380.0, 60.0, &curve, 400.0), 20.0);
+        assert_eq!(null_result_daily_curve_award(400.0, 60.0, &curve, 400.0), 0.0);
+        assert_eq!(null_result_daily_curve_award(580.0, 75.0, &curve, 1500.0), 48.0);
+        assert_eq!(null_result_daily_curve_award(1200.0, 75.0, &curve, 1500.0), 8.0);
+        assert_eq!(null_result_daily_curve_award(1496.0, 75.0, &curve, 1500.0), 4.0);
+        assert_eq!(null_result_daily_curve_award(1500.0, 75.0, &curve, 1500.0), 0.0);
     }
 }

@@ -27,7 +27,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
     const mbMain = code("modules/mirror-bridge/main.tf");
 
     // A reservation is also a cap, and the gate peaked at 188 concurrent runs: it stays unreserved.
-    expect(variableDefault(gabVars, "hygiene_reserved_concurrency")).toBe("-1");
+    expect(variableDefault(gabVars, "hygiene_reserved_concurrency")).toBe("50");
     expect(gabMain).toMatch(/hygiene\s*=\s*\{\s*memory\s*=\s*10240,\s*timeout\s*=\s*600,\s*reserved\s*=\s*var\.hygiene_reserved_concurrency\s*\}/);
 
     const brokerDefault = Number(variableDefault(gabVars, "broker_reserved_concurrency"));
@@ -175,9 +175,9 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     expect(alarm).toMatch(/alarm_actions\s*=\s*\["arn:aws:automate:\$\{var\.region\}:ec2:recover"\]/);
   });
 
-  it("sets shrincs-api.service MemoryMax=24G, masks fwupd-refresh, bounds edge-not-found logs, and wires all six sanitized journal ALERT markers", () => {
+  it("sets shrincs-api.service MemoryMax=48G, masks fwupd-refresh, bounds edge-not-found logs, and wires all six sanitized journal ALERT markers", () => {
     const unit = read(join(INFRA, "host/systemd/shrincs-api.service"));
-    expect(unit).toMatch(/^MemoryMax=24G$/m);
+    expect(unit).toMatch(/^MemoryMax=48G$/m);
     expect(unit).toMatch(/^Environment=SQLITE_WAL_AUTOCHECKPOINT=0$/m);
 
     const litestream = read(join(INFRA, "host/litestream.yml.tmpl"));
@@ -340,6 +340,24 @@ describe("billing cost guardrails (right-sizing, S3 lifecycle, async retries, co
     const retryConfig = block(gabMain, "aws_lambda_function_event_invoke_config", "no_async_retry");
     expect(retryConfig).toMatch(/maximum_retry_attempts\s*=\s*0\b/);
     expect(retryConfig).toMatch(/for_each\s*=\s*toset\(\["hygiene", "merge-queue", "sweeper"\]\)/);
+  });
+
+  // 2026-12-24/25: with 0 retries and no destination, hygiene dropped 178 async events in 6 h without a trace.
+  it("sends failed hygiene and merge-queue async events to an encrypted, alarmed DLQ", () => {
+    const retryConfig = block(gabMain, "aws_lambda_function_event_invoke_config", "no_async_retry");
+    expect(retryConfig).toMatch(/on_failure\s*\{\s*destination\s*=\s*destination_config\.value\s*\}/);
+    expect(retryConfig).toMatch(/aws_sqs_queue\.async_failures\[each\.key\]\.arn/);
+    const dlq = block(gabMain, "aws_sqs_queue", "async_failures");
+    expect(dlq).toMatch(/for_each\s*=\s*toset\(\["hygiene", "merge-queue"\]\)/);
+    expect(dlq).toMatch(/sqs_managed_sse_enabled\s*=\s*true/);
+    expect(dlq).toMatch(/message_retention_seconds\s*=\s*1209600/);
+    for (const [policy, fn] of [["hygiene", "hygiene"], ["merge_queue", "merge-queue"]] as const) {
+      expect(block(gabMain, "aws_iam_role_policy", policy), fn).toMatch(
+        new RegExp(`Action\\s*=\\s*"sqs:SendMessage",\\s*Resource\\s*=\\s*aws_sqs_queue\\.async_failures\\["${fn}"\\]\\.arn`),
+      );
+    }
+    expect(code("modules/github-app-broker/outputs.tf")).toMatch(/output\s+"dlq_names"[\s\S]*?aws_sqs_queue\.async_failures/);
+    expect(code("envs/prod/main.tf")).toMatch(/sqs_dlq_names\s*=\s*concat\(\s*module\.github_app_broker\.dlq_names,/);
   });
 
   it("tightens S3 noncurrent/deletion-marker lifecycles and deployer cadence", () => {

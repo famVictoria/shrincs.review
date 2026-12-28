@@ -646,27 +646,45 @@ fn write_overload_counters_and_incidents_are_additive() {
         assert_eq!((code, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
     };
 
-    // 1st refusal: components degraded, write_overload present with refusals_1m == 1, no sustained incident yet.
+    // 1st isolated refusal: write_overload telemetry records refusals_1m == 1, while components stay ok and incidents stays empty (#128844).
     refuse();
     let (_, st1) = api.get(&Who::Nobody, "/api/v1/status");
-    assert_eq!(st1["components"][0]["state"], "degraded");
-    assert_eq!(st1["components"][1]["state"], "degraded");
+    assert_eq!(st1["components"][0]["state"], "ok");
+    assert_eq!(st1["components"][1]["state"], "ok");
     assert_eq!(st1["write_overload"]["refusals_1m"], json!(1));
     assert_eq!(st1["write_overload"]["refusals_5m"], json!(1));
     assert_eq!(st1["incidents"], json!([]));
     let (_, live1) = api.get(&Who::Nobody, "/api/v1/status/live");
     assert_eq!(live1["service"]["write_overload"]["refusals_1m"], json!(1));
 
-    // Advance past 15 s public status cache (still inside 30 s burst window), trigger 2nd refusal -> sustained incident.
+    // Advance past 15 s public status cache (still inside 30 s burst window), trigger 2nd refusal -> components degraded & sustained incident.
     api.pass(15_001);
     refuse();
     let (_, st2) = api.get(&Who::Nobody, "/api/v1/status");
+    assert_eq!(st2["components"][0]["state"], "degraded");
+    assert_eq!(st2["components"][1]["state"], "degraded");
     assert_eq!(st2["write_overload"]["refusals_5m"], json!(2));
     let incidents = st2["incidents"].as_array().unwrap();
     assert_eq!(incidents.len(), 1, "{st2}");
-    assert!(incidents[0]["summary"].as_str().unwrap().contains("Task API writes overloaded"));
+    assert!(incidents[0]["summary"].as_str().unwrap().contains("Task API writes overloaded: 2 write(s) refused in the last 5 minutes"));
     let (_, live2) = api.get(&Who::Nobody, "/api/v1/status/live");
     assert_eq!(live2["service"]["write_overload"]["refusals_5m"], json!(2));
+
+    // Issue #218499: sustain refusals across >5 minutes so cumulative episode refusals > refusals_5m;
+    // the incident summary must still report the exact 5-minute window count matching write_overload.refusals_5m.
+    for _ in 0..15 {
+        api.pass(25_000);
+        refuse();
+    }
+    let (_, st_long) = api.get(&Who::Nobody, "/api/v1/status");
+    let refusals_5m = st_long["write_overload"]["refusals_5m"].as_u64().unwrap();
+    assert!(refusals_5m < 17, "5m ring must roll off refusals older than 5 minutes: {st_long}");
+    let expected_phrase = format!("Task API writes overloaded: {refusals_5m} write(s) refused in the last 5 minutes");
+    assert!(
+        st_long["incidents"][0]["summary"].as_str().unwrap().contains(&expected_phrase),
+        "expected {expected_phrase:?} in {}",
+        st_long["incidents"][0]["summary"],
+    );
 
     // After 30 s recovery window, write_overload is omitted and incidents are cleared again.
     api.pass(30_000);

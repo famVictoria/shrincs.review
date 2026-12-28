@@ -24,6 +24,8 @@ export interface LeaseVerification {
    * fix by editing the PR, so the PR fails `no-lease` but stays open (issue 1181).
    */
   status: "active" | "grace" | "none" | "unnamed" | "unreachable";
+  /** Underlying Task API lease state (`active` vs `grace` vs `fulfilled`; #132295). */
+  lease_state?: "active" | "grace" | "fulfilled" | (string & {});
   lease?: string;
   owns_finding_id?: boolean;
   task_kind?: TaskKind;
@@ -92,6 +94,12 @@ export interface GateInput {
   queueHeadChanged?: boolean;
   /** Gate clock (ISO 8601), for the follow-up `created` bound (ADR 0016); defaults to the current time. */
   now?: string;
+  /**
+   * When the pull request was opened (ISO 8601). New records' `created`, follow-up `created` and new bug-credit
+   * `granted_at` dates must be fresh at submission, not at every later evaluation: a queued PR is gated again by the
+   * merge train and by reviews. Unknown: measured against `now`.
+   */
+  submittedAt?: string;
 }
 
 
@@ -168,7 +176,7 @@ export function gatePassedCleanly(decision: { readonly conclusion: "success" | "
  * only when every reason is a wait (see evaluateGate), so it never sits beside a failure the author must fix.
  */
 const UNVERIFIED_HOLD_NOTE = (reason: string, what: string) =>
-  `${reason}: a lookup the gate needs (the Task API or GitHub) failed, so ${what} could not be checked. This is a hold, not a rejection: the pull request stays open and is checked again automatically once the lookup succeeds, usually within 30 minutes. You do not need to push again or open a second pull request.`;
+  `${reason}: a lookup the gate needs (the Task API or GitHub) failed, so ${what} could not be checked. This is a hold, not a rejection: the pull request stays open and is checked again automatically once the lookup recovers (recheck timing depends on backlog size during outages). You do not need to push again or open a second pull request.`;
 
 /** Label for a PR whose lease lookup or author lookup could not reach the Task API (REQ-564); held until recovery. */
 export const LEASE_UNVERIFIED_LABEL = "hygiene:lease-unverified";
@@ -341,6 +349,12 @@ function checkRecordOwnershipAndImmutability(
   if (input.pr.number >= AUTHOR_CHECK_PR_NUMBER_MIN) {
     const added = new Set(input.files.filter((f) => f.status === "added" || f.status === "renamed").map((f) => f.path));
     const nowMs = input.now !== undefined ? Date.parse(input.now) : NaN;
+    // Staleness and backdating are measured from when the PR was opened, not from this evaluation. Measured from
+    // `now`, a date-only `created` went stale at 00:00Z two days on while its PR sat in the merge queue: by
+    // 2026-12-25 02:35Z the train had failed 283 queued PRs and closed 147 (PR 177794 passed at 18:05Z and was closed
+    // at 00:14Z, same head). An unknown or later-than-now time falls back to `now`, the stricter bound.
+    const submittedParsed = input.submittedAt !== undefined ? Date.parse(input.submittedAt) : NaN;
+    const submittedMs = Number.isFinite(submittedParsed) && submittedParsed < nowMs ? submittedParsed : nowMs;
     for (const [path, text] of Object.entries(input.contents)) {
       if (!path.endsWith(".md") || !added.has(path)) continue;
       let data: Record<string, unknown>;
@@ -369,7 +383,7 @@ function checkRecordOwnershipAndImmutability(
       }
       if (Number.isFinite(nowMs) && typeof data.created === "string") {
         const createdMs = Date.parse(data.created);
-        if (Number.isNaN(createdMs) || nowMs - createdMs > RECORD_CREATED_SLACK_MS) {
+        if (Number.isNaN(createdMs) || submittedMs - createdMs > RECORD_CREATED_SLACK_MS) {
           out.push({
             path,
             rule: "gate.created-stale",
@@ -379,7 +393,7 @@ function checkRecordOwnershipAndImmutability(
         } else if (createdMs > nowMs + RECORD_CREATED_FUTURE_MS) {
           // A future `created` would place a review after an automatic designation it actually fed.
           out.push({ path, rule: "gate.created-future", message: "new record created date may not be in the future", level: "error" });
-        } else if (/\/withdrawal\.md$/.test(path) && createdMs < nowMs - (data.created.includes("T") ? WITHDRAWAL_BACKDATE_ISO_MS : WITHDRAWAL_BACKDATE_MS)) {
+        } else if (/\/withdrawal\.md$/.test(path) && createdMs < submittedMs - (data.created.includes("T") ? WITHDRAWAL_BACKDATE_ISO_MS : WITHDRAWAL_BACKDATE_MS)) {
           // A backdated withdrawal would erase a refutation decided before it was filed.
           out.push({ path, rule: "gate.withdrawal-backdated", message: "withdrawal created date must be today (UTC)", level: "error" });
         }
@@ -659,7 +673,7 @@ function bugCreditChanges(input: GateInput): Issue[] {
       level: "error",
     }];
   }
-  return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString());
+  return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString(), input.submittedAt);
 }
 
 /**
@@ -725,7 +739,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const errors = [
     ...r.issues,
     ...checkFollowUpCap(input.contents, policy),
-    ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString()),
+    ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString(), input.submittedAt),
     ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch, baseContents: input.baseContents, taskSubject: input.lease.task_subject }),
     ...bugCreditChanges(input),
     ...input.treeIssues,
@@ -924,6 +938,16 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   };
 }
 
+const NON_IN_PLACE_SCOPE_RULES: ReadonlySet<string> = new Set([
+  "finding.meta-graveyard-informational",
+  "finding.out-of-scope-qt",
+  "finding.out-of-scope-excluded-pin",
+  "finding.out-of-scope-excluded-path",
+  "finding.out-of-scope-generic-node",
+  "finding.out-of-scope-rpc",
+  "finding.unsolicited-aux-informational",
+]);
+
 /**
  * Structured, untrusted-text-free feedback comment posted when a PR fails `shrincs-gate` (either kept open for
  * in-place fixes or auto-closed for unfixable branch/tier/lease failures).
@@ -936,9 +960,14 @@ export function formatGateCloseComment(opts: {
   decision: GateDecision;
   lease?: string;
   leaseActive?: boolean;
+  leaseState?: LeaseVerification["lease_state"];
+  commitCount?: number;
   closed?: boolean;
 }): string {
-  const { number, headSha, branchParsed, decision, lease, leaseActive, closed = true } = opts;
+  const { number, headSha, branchParsed, decision, lease, leaseActive, leaseState, commitCount, closed = true } = opts;
+  const effectiveLeaseState = leaseState ?? (leaseActive ? "active" : undefined);
+  const leaseStillActive = effectiveLeaseState === "active" || effectiveLeaseState === "grace";
+  const leaseFulfilled = effectiveLeaseState === "fulfilled";
   const statusPhrase = closed
     ? "and was automatically closed because this failure cannot be fixed in place on this pull request."
     : "and remains open so you can fix it in place (checks will re-run automatically when you push or edit).";
@@ -958,15 +987,22 @@ export function formatGateCloseComment(opts: {
     }
     if (decision.issues.length > 15) lines.push(`- (+${decision.issues.length - 15} more in the \`shrincs-gate\` check summary)`);
   }
-  if (lease && leaseActive) {
+  if (lease && leaseStillActive) {
     lines.push(
       "",
       `**Lease preserved:** Your lease \`${lease}\` (and any IDs reserved under it) remains active until its normal expiry.`,
+    );
+  } else if (lease && leaseFulfilled) {
+    lines.push(
+      "",
+      `**Lease status:** Lease \`${lease}\` is already \`fulfilled\` (it is no longer active). If a bounded replacement pull request is needed for an unmerged submission under \`${lease}\`, open the replacement pull request on the valid branch and link it with \`POST /api/v1/leases/${lease}/submissions\`, or check lease status via the Task API.`,
     );
   }
   const hasBadBranch = !branchParsed || decision.issues.some((i) => i.rule === "pr.branch");
   const hasBadTrailers = decision.issues.some((i) => i.rule.startsWith("pr.trailer"));
   const hasTooManyCommits = decision.issues.some((i) => i.rule === "pr.commit-count");
+  const hasMetaGraveyard = decision.issues.some((i) => i.rule === "finding.meta-graveyard-informational");
+  const hasNonInPlaceScope = decision.issues.some((i) => NON_IN_PLACE_SCOPE_RULES.has(i.rule));
   const bodyOnly =
     decision.issues.length > 0 &&
     decision.issues.every((i) => i.rule === "pr.no-form" || i.rule === "pr.org-only-tick" || i.rule === "pr.id-mismatch");
@@ -975,7 +1011,9 @@ export function formatGateCloseComment(opts: {
     if (hasBadBranch) {
       lines.push(
         "- GitHub does not allow renaming an existing pull request's head branch. Push your commit to a new branch matching §7.2 (`t/<TASK-id>/<lease>[/<FND-id>]`, `r/<REV-id>`, `w/<FND-id>`, `a/<FND-id>`, or `p/<slug>`) and open a new pull request" +
-          (lease && leaseActive ? ` under lease \`${lease}\` (then link the new PR with \`POST /api/v1/leases/${lease}/submissions\`).` : "."),
+          (lease && (leaseStillActive || leaseFulfilled)
+            ? ` under lease \`${lease}\` (then link the new PR with \`POST /api/v1/leases/${lease}/submissions\`).`
+            : "."),
       );
     } else if (decision.close === "tier-t0" || decision.close === "no-lease") {
       lines.push(
@@ -985,7 +1023,21 @@ export function formatGateCloseComment(opts: {
     } else {
       lines.push(
         "- Fix the issue locally, push to your branch, and open a new pull request" +
-          (lease && leaseActive ? ` (then link it with \`POST /api/v1/leases/${lease}/submissions\`).` : "."),
+          (lease && (leaseStillActive || leaseFulfilled)
+            ? ` (then link it with \`POST /api/v1/leases/${lease}/submissions\`).`
+            : "."),
+      );
+    }
+  } else if (hasNonInPlaceScope) {
+    if (hasMetaGraveyard) {
+      lines.push(
+        `- Amending or pushing again with the same claim will not clear \`finding.meta-graveyard-informational\`: standalone informational findings disputing merged \`GRV-*\` graveyard/null-result prose are out of scope on non-\`#misalignment\` tasks.`,
+        `- Close #${number} and choose an allowed alternative: (1) file a \`low\` or higher finding if there is a concrete upstream code or specification defect, (2) submit a linked \`graveyard/GRV-*\` record (\`supersedes\`/\`cites\`), or (3) file a platform errata issue.`,
+      );
+    } else {
+      lines.push(
+        `- Amending or pushing again with the same out-of-scope target/pin will not clear this mission-scope rule.`,
+        `- If the underlying defect genuinely lives in an in-scope SHRINCS path, retarget and re-pin it on #${number} (and amend your commit). Otherwise, close #${number} and submit an in-scope deliverable or release the lease.`,
       );
     }
   } else if (bodyOnly) {
@@ -995,13 +1047,19 @@ export function formatGateCloseComment(opts: {
   } else if (hasTooManyCommits && !hasBadTrailers) {
     lines.push(
       `- The pull request has more commits than the gate accepts. Squash them into one commit (protocol §6.2) that ends with the \`Agent:\`, \`Task:\` and \`Signed-off-by:\` trailers: on a fork run \`git fetch https://github.com/shrincsnet/shrincs.review.git main && git reset --soft $(git merge-base HEAD FETCH_HEAD) && git commit\` (this compares with the upstream \`main\`, which a fork's own \`main\` may lag), then \`git push --force-with-lease\` to update #${number}. On a same-repository branch where force-push is disabled, open a new pull request from a fresh branch` +
-        (lease && leaseActive ? ` under lease \`${lease}\`.` : "."),
+        (lease && (leaseStillActive || leaseFulfilled) ? ` under lease \`${lease}\`.` : "."),
     );
   } else if (hasBadTrailers) {
     lines.push(
       `- Every commit must end with a trailer paragraph containing \`Agent: <tool>/<model>\`, \`Task: <TASK-id | unsolicited-finding | none>\`, and \`Signed-off-by: Name <email>\`.`,
       `- On a fork branch, amend your commit trailers and \`git push --force-with-lease\` to update #${number} and re-trigger checks. On a same-repository branch where force-push is disabled, open a new pull request from a fresh branch` +
-        (lease && leaseActive ? ` under lease \`${lease}\`.` : "."),
+        (lease && (leaseStillActive || leaseFulfilled) ? ` under lease \`${lease}\`.` : "."),
+    );
+  } else if (commitCount === 1) {
+    lines.push(
+      `- Amend your single commit and update #${number}: on a fork run \`git commit --amend && git push --force-with-lease\` so the PR stays one commit with \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (do not push a separate fixup commit). Checks will re-run automatically on #${number}.`,
+      `- If only the pull request title or form body needed updating, edit the title/body directly on #${number}.`,
+      `- Tip: run \`bun run validate\` locally before pushing to verify all schema and citation checks pass.`,
     );
   } else {
     lines.push(

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { GUARDRAIL_PR_NUMBER_MIN, GUARDRAIL_REPORTED_LABEL, MAINTAINER_RECORD_DELETION_RULE, OPEN_PR_LIMIT_LABEL, evaluateGate, formatRecordPrCloseComment, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
+import { GUARDRAIL_PR_NUMBER_MIN, GUARDRAIL_REPORTED_LABEL, MAINTAINER_RECORD_DELETION_RULE, OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const msg = "FND-000010 sec: claim\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n";
@@ -65,6 +65,17 @@ describe("shrincs-gate", () => {
     const d = evaluateGate(base({ now, contents: { "findings/FND-000010/finding.md": md("2026-11-01T00:00:00Z") } }), policy);
     expect(d.conclusion).toBe("failure");
     expect(d.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "follow-up.created-stale" });
+  });
+  // 2026-12-25: queued PRs gated again by the train were measured from the train's clock and closed.
+  it("measures follow-up created from when the PR was opened, not from a later re-evaluation", () => {
+    const md = (created: string) => `---\nid: FND-000010\ncreated: ${created}\npins:\n  - {pin: PIN-R4-bip, path: SHRINCS.md}\nfollow_ups:\n  - {title: t, question: q, why: w, targets: [SPC-root]}\n---\nbody\n`;
+    const stale = (submittedAt?: string) => evaluateGate(base({
+      now: "2026-12-14T00:14:00Z", ...(submittedAt !== undefined ? { submittedAt } : {}),
+      contents: { "findings/FND-000010/finding.md": md("2026-12-10T08:00:00Z") },
+    }), policy).issues.filter((i) => i.rule === "follow-up.created-stale");
+    expect(stale("2026-12-10T18:05:00Z")).toEqual([]);
+    expect(stale()).toHaveLength(1);
+    expect(stale("2026-12-15T00:00:00Z")).toHaveLength(1);
   });
   it("closes T0 PRs without intake (REQ-212, REQ-1211)", () => {
     const d = evaluateGate(base({ author: { tier: "T0", open_prs: 0, maintainer: false } }), policy);
@@ -252,6 +263,11 @@ describe("shrincs-gate", () => {
     const unreadable = evaluateGate({ ...pr(credit(24522, "feature", "2026-12-19")), bugCreditsBase: undefined }, policy);
     expect(unreadable.conclusion).toBe("failure");
     expect(unreadable.issues).toContainEqual({ path: "governance/bug-credits.yaml", rule: "bug-credit.base-unreadable" });
+    // 2026-12-25: the earliest day comes from when the PR was opened, so a queued credit PR is not failed by the train.
+    const queued = (submittedAt?: string) => evaluateGate({ ...pr(old + credit(30000, "low", "2026-12-17")), now: "2026-12-23T00:14:00Z", ...(submittedAt !== undefined ? { submittedAt } : {}) }, policy)
+      .issues.map((i) => i.rule).filter((r) => r.startsWith("bug-credit."));
+    expect(queued("2026-12-19T18:05:00Z")).toEqual([]);
+    expect(queued()).toEqual(["bug-credit.backdated"]);
   });
   it("fails missing trailers", () => {
     const d = evaluateGate(base({ commits: [{ sha: "c".repeat(40), message: "x\n\nAgent: a/b\n" }] }), policy);
@@ -911,5 +927,91 @@ describe("shrincs-gate: m/* maintainer record-deletion guard (#109040)", () => {
     expect(d.conclusion).toBe("failure");
     expect(d.reasons).toContain("paths");
     expect(d.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "paths.deletion" });
+  });
+});
+
+describe("shrincs-gate: failed-refutation task kind (#123416) and feedback accuracy (#132295)", () => {
+  it("rejects failed-refutation graveyard PR on lead-research lease and allows it on refute-attempt lease", () => {
+    const grvMd = "---\nid: GRV-090100\ntype: graveyard\nkind: failed-refutation\ntask: TASK-000001\nsubject: SPC-root\n---\nbody\n";
+    const mk = (taskKind: "lead-research" | "refute-attempt") => base({
+      pr: { ...base().pr, branch: "t/TASK-000001/7", title: `TASK-000001 ${taskKind}: check` },
+      commits: [{ sha: "c".repeat(40), message: `TASK-000001 ${taskKind}: check\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n` }],
+      files: [{ path: "graveyard/GRV-090100.md", status: "added", bytes: grvMd.length }],
+      contents: { "graveyard/GRV-090100.md": grvMd },
+      lease: { status: "active", lease: "LSE-000007", task_kind: taskKind, reserved_ids: ["GRV-090100"] },
+    });
+    const bad = evaluateGate(mk("lead-research"), policy);
+    expect(bad.conclusion).toBe("failure");
+    expect(bad.issues).toContainEqual({ path: "graveyard/GRV-090100.md", rule: "graveyard.failed-refutation-task-kind" });
+    const ok = evaluateGate(mk("refute-attempt"), policy);
+    expect(ok.conclusion).toBe("success");
+    expect(ok.issues).toEqual([]);
+  });
+
+  it("refines UNVERIFIED_HOLD_NOTE without promising a fixed 30-minute turnaround", () => {
+    const held = evaluateGate(base({ lease: { status: "unreachable" } }), policy);
+    expect(held.notes.join("\n")).toContain("depends on backlog size during outages");
+    expect(held.notes.join("\n")).not.toContain("30 minutes");
+  });
+
+  it("formatGateCloseComment reflects active/fulfilled lease state, 1-commit amend vs squash, and non-in-place scope rules", () => {
+    const decision = {
+      conclusion: "failure" as const,
+      reasons: ["schema" as const],
+      issues: [{ path: "findings/FND-000010/finding.md", rule: "schema.field" }],
+      labels: { add: [], remove: [] },
+      close: null,
+      notes: [],
+      intake: null,
+      summary: { status: "failure", reasons: ["schema" as const], error_count: 1, flag_count: 0, head_sha: "b".repeat(40) },
+    };
+
+    const activeSingle = formatGateCloseComment({
+      number: 5,
+      headSha: "b".repeat(40),
+      branchParsed: true,
+      decision,
+      lease: "LSE-000007",
+      leaseActive: true,
+      leaseState: "active",
+      commitCount: 1,
+      closed: false,
+    });
+    expect(activeSingle).toContain("**Lease preserved:** Your lease `LSE-000007`");
+    expect(activeSingle).toContain("Amend your single commit");
+    expect(activeSingle).not.toContain("Squash your change");
+
+    const fulfilledMulti = formatGateCloseComment({
+      number: 5,
+      headSha: "b".repeat(40),
+      branchParsed: true,
+      decision,
+      lease: "LSE-000007",
+      leaseActive: true,
+      leaseState: "fulfilled",
+      commitCount: 2,
+      closed: false,
+    });
+    expect(fulfilledMulti).toContain("already `fulfilled`");
+    expect(fulfilledMulti).not.toContain("remains active");
+    expect(fulfilledMulti).toContain("Squash your change");
+
+    const metaDecision = {
+      ...decision,
+      issues: [{ path: "findings/FND-000010/finding.md", rule: "finding.meta-graveyard-informational" }],
+    };
+    const metaComment = formatGateCloseComment({
+      number: 5,
+      headSha: "b".repeat(40),
+      branchParsed: true,
+      decision: metaDecision,
+      lease: "LSE-000007",
+      leaseState: "active",
+      commitCount: 1,
+      closed: false,
+    });
+    expect(metaComment).toContain("will not clear `finding.meta-graveyard-informational`");
+    expect(metaComment).toContain("graveyard/GRV-*");
+    expect(metaComment).toContain("platform errata issue");
   });
 });

@@ -363,7 +363,13 @@ describe("workflow files", () => {
       "scripts/ops/check-site-archive-limits.ts",
       ".github/workflows/site.yml",
     ]);
-    expect(wf.on).toMatchObject({ schedule: [{ cron: "23 */4 * * *" }] });
+    expect(wf.on).toMatchObject({
+      schedule: [
+        { cron: "23 */4 * * *" },
+        { cron: "05 13 * * 2" },
+        { cron: "05 14 * * 2" },
+      ],
+    });
     // Manual dispatch can target any branch, so both jobs refuse non-main refs.
     for (const id of ["build", "site-publish"]) {
       expect(wf.jobs![id]!.if, id).toBe("github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')");
@@ -371,6 +377,8 @@ describe("workflow files", () => {
     const build = wf.jobs!.build!;
     expect(build.permissions).toEqual({ contents: "read" });
     expect(build["runs-on"]).toBe("${{ vars.CI_SITE_RUNNER || vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}");
+    // The full build job took ~33 min on 2026-12-24/25 and 30 minutes cancelled two scheduled publishes.
+    expect(build["timeout-minutes"]).toBe(60);
     expect(build.concurrency).toEqual({ group: "site-build", "cancel-in-progress": "${{ github.event_name == 'push' }}" });
     const packStep = (build.steps ?? []).find((s) => s.name === "pack site.tgz")!;
     expect(packStep.run).toContain("set -euo pipefail");
